@@ -40,7 +40,7 @@ Without `--stage`, it uses `SST_STAGE`, then `.sst/stage`, then your user name.
 Not supported yet; each stops with an error:
 
 - `sst dev`, and the `cloudflare` home
-- Go and Rust functions, and Python container images
+- Go and Rust functions
 - Cloudflare Workers, and DNS records on Cloudflare or Vercel
 - `providers.aws.assumeRoles`; use a profile that assumes the role
 - `catalog:` versions in `nodejs.install`
@@ -71,6 +71,14 @@ Python functions need [uv](https://docs.astral.sh/uv/) and a `pyproject.toml` at
 - Your `.venv` is not changed. `sst` runs `uv sync`.
 
 A function without compiled dependencies gets the same bundle from both tools, unless its package is one of those `sst` can't place.
+
+### Container images
+
+`python: { container: true }` needs a running Docker with buildx. A `Dockerfile` next to the function's `pyproject.toml` is used unchanged; otherwise SST's built-in one is used.
+
+- The built-in Dockerfile is set to the function's `runtime`. `sst` always builds it with Python 3.11.
+- Removing a stage leaves its images in the account's shared `sst-asset` repository.
+- Switching a stage between `sst` and `ssb` can rebuild an image once, because `ssb` gives the Dockerfile the same file mode on every machine.
 
 ## Next.js
 

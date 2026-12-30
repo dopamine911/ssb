@@ -145,7 +145,8 @@ priv fn build_function(ctx: RpcContext, input: std.json.Value) -> std.json.Value
         std.sys.Fs.create_dir_mode(out, 493) catch { e => fail io_fail("could not create $out", e) }
     }
     if bundle.is_empty() && runtime.starts_with("python") {
-        handler = build_python(ctx, runtime, at(input, "properties"), handler, out)?
+        let container = at(input, "isContainer").as_bool() == .Some(true)
+        handler = build_python(ctx, runtime, at(input, "properties"), container, handler, out)?
     } else if bundle.is_empty() {
         let (base, name) = split_handler(handler)
         let file = ""

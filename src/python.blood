@@ -1,4 +1,4 @@
-/// Packages Python functions with `uv` for Lambda's zip format.
+/// Packages Python functions with `uv`, as a zip's contents or as the folder a container image is built from.
 namespace ssb
 
 /// The Python version and wheel platform for a Lambda runtime such as `python3.11`.
@@ -49,14 +49,21 @@ pub fn place_package(out: str, unpacked: str) needs { std.sys.Fs } fails { Fail 
     remove_tree("$out/$unpacked")?
 }
 
+/// SST's built-in Dockerfile, set to the function's Python version instead of always 3.11.
+pub fn dockerfile_for(text: str, version: str) -> str fails { Fail } {
+    let fixed = "ARG PYTHON_VERSION=3.11"
+    if !text.contains(fixed) { fail Fail { message: "SST's Python Dockerfile has no \"$fixed\" line to set to $version" } }
+    let out = text.replace(fixed, "ARG PYTHON_VERSION=$version")
+    let minor = std.num.parse_u64(version.replace("3.", "")) ?? 0
+    // Lambda's images have only dnf from 3.12 on.
+    if minor >= 12 { out.replace("yum install", "dnf install") } else { out }
+}
+
 /// Builds a Python handler into `out` and returns the handler Lambda should call.
-pub fn build_python(ctx: RpcContext, runtime: str, props: std.json.Value, handler: str, out: str) -> str
+/// For a container, `out` gets a Dockerfile, which installs the dependencies itself.
+pub fn build_python(ctx: RpcContext, runtime: str, props: std.json.Value, container: bool, handler: str, out: str) -> str
     needs { std.sys.Process, std.sys.Fs } fails { Fail }
 {
-    let container = at(props, "container")
-    if !container.is_null() && container.as_bool() != .Some(false) {
-        fail Fail { message: "ssb does not build Python container images yet. Remove `python.container`, or deploy this app with sst $SST_VERSION." }
-    }
     let (base, name) = split_handler(handler)
     let file = std.path.normalize(std.path.join(ctx.root, "$base.py"))
     if !exists(file) { fail Fail { message: "Handler not found: $handler" } }
@@ -85,8 +92,18 @@ pub fn build_python(ctx: RpcContext, runtime: str, props: std.json.Value, handle
     }
 
     let (version, platform) = python_target(runtime, text_at(props, "architecture"))
-    let install: Vec<str> = ["pip", "install", "-r", requirements, "--target", out.clone(), "--python-platform", platform, "--python-version", version]
-    let _ = run_ok("Installing Python packages for $handler", "uv", install, out, ctx.env)?
+    if container {
+        let custom = "$dir/Dockerfile"
+        let text = if exists(custom) {
+            read_text(custom)?
+        } else {
+            dockerfile_for(read_text("${ctx.data}/platform/dist/dockerfiles/python.Dockerfile")?, version)?
+        }
+        write_text("$out/Dockerfile", text)?
+    } else {
+        let install: Vec<str> = ["pip", "install", "-r", requirements, "--target", out.clone(), "--python-platform", platform, "--python-version", version]
+        let _ = run_ok("Installing Python packages for $handler", "uv", install, out, ctx.env)?
+    }
 
     let built = bundled_path(module_name(project), base_in(dir, file))
     if !exists("$out/$built.py") {
