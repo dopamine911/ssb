@@ -135,8 +135,8 @@ priv fn build_function(ctx: RpcContext, input: std.json.Value) -> std.json.Value
     let maps: Vec<str> = []
     let runtime = text_at(input, "runtime")
     if bundle.is_empty() {
-        if !runtime.starts_with("node") && !runtime.starts_with("python") {
-            fail Fail { message: "ssb builds Node.js and Python functions only, not \"$runtime\". Deploy this app with sst $SST_VERSION, or pass a prebuilt `bundle`." }
+        if !runtime.starts_with("node") && !runtime.starts_with("python") && runtime != "go" {
+            fail Fail { message: "ssb builds Node.js, Python and Go functions only, not \"$runtime\". Deploy this app with sst $SST_VERSION, or pass a prebuilt `bundle`." }
         }
         out = "${ctx.work}/artifacts/${text_at(input, "functionID")}-src"
         remove_tree(out)?
@@ -144,7 +144,9 @@ priv fn build_function(ctx: RpcContext, input: std.json.Value) -> std.json.Value
         // The mode ends up in the zip, and so in the code hash: 0755, as SST creates it.
         std.sys.Fs.create_dir_mode(out, 493) catch { e => fail io_fail("could not create $out", e) }
     }
-    if bundle.is_empty() && runtime.starts_with("python") {
+    if bundle.is_empty() && runtime == "go" {
+        handler = build_go(ctx, text_at(at(input, "properties"), "architecture"), handler, out)?
+    } else if bundle.is_empty() && runtime.starts_with("python") {
         let container = at(input, "isContainer").as_bool() == .Some(true)
         handler = build_python(ctx, runtime, at(input, "properties"), container, handler, out)?
     } else if bundle.is_empty() {
