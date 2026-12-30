@@ -57,7 +57,22 @@ It doesn't generate Python or Ruby types.
 - Router and key-value updates give up after 100 conflicts with other deploys. `sst` retries forever.
 - Shared buckets are created only when AWS confirms the account has no SST bootstrap, not when the check fails.
 
-`StaticSite` and `Router` are tested on AWS. Server-rendered sites, `Vector`, hosted zone lookups and the RDS role lookup use ported code that has not run against AWS yet.
+`StaticSite`, `Router` and `Nextjs` (Next.js 14.2) are tested on AWS. Other server-rendered sites, `Vector`, hosted zone lookups and the RDS role lookup use ported code that has not run against AWS yet.
+
+## Next.js
+
+Two settings are needed, with `sst` as well as `ssb`:
+
+- In `tsconfig.json`, add `sst.config.ts` to `exclude`. Otherwise `next build` type-checks SST's own components and fails.
+- In `next.config.js`, keep the SST SDK out of the bundle if a page uses `Resource`. SDK 4.9.3 is marked as free of side effects, so Next.js drops the code that loads the links, and the page fails with "It does not look like SST links are active".
+
+```js
+module.exports = {
+  experimental: { serverComponentsExternalPackages: ["sst"] },
+};
+```
+
+`diff` always lists changes for a Next.js site, because every build differs.
 
 ## Develop
 
