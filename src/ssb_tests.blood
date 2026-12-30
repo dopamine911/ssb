@@ -229,6 +229,40 @@ test "a domain belongs to its closest hosted zone" {
     assert zone_for(zones, "com") is .None
 }
 
+test "Python packages are chosen for Lambda's Python and Linux, not this machine's" {
+    assert python_target("python3.9", "x86_64") == ("3.9", "x86_64-manylinux_2_17")
+    assert python_target("python3.11", "arm64") == ("3.11", "aarch64-manylinux_2_17")
+    assert python_target("python3.12", "x86_64") == ("3.12", "x86_64-unknown-linux-gnu")
+    assert python_target("python3.13", "arm64") == ("3.13", "aarch64-unknown-linux-gnu")
+}
+
+test "a Python project's name is read and spelled as its archive spells it" {
+    assert project_name("[tool.x]\nname = \"no\"\n[project]\nname = \"My-App.api\" # comment\n")? == "My-App.api"
+    assert project_name("[tool.x]\nname = \"no\"\n")? == ""
+    assert (try project_name("[project")) is .Err(_)
+    assert module_name("My-App.api") == "my_app_api" && module_name("a--b") == "a_b"
+}
+
+test "Python handlers are found with and without a src folder" {
+    assert bundled_path("functions", "src/functions/v1/api") == "functions/v1/api"
+    assert bundled_path("functions", "api") == "functions/api"
+    assert bundled_path("functions", "src/other/api") == "functions/src/other/api"
+    provide { std.sys.MemFs } {
+        make_dirs("/out/my_app-1.0.0/src/my_app")?
+        write_text("/out/my_app-1.0.0/src/my_app/api.py", "new")?
+        write_text("/out/my_app-1.0.0/PKG-INFO", "x")?
+        make_dirs("/out/my_app")?
+        write_text("/out/my_app/stale.py", "old")?
+        place_package("/out", "my_app-1.0.0")?
+        assert read_text("/out/my_app/api.py")? == "new"
+        assert !exists("/out/my_app/stale.py") && !exists("/out/my_app-1.0.0")
+        make_dirs("/out/flat-1.0.0")?
+        write_text("/out/flat-1.0.0/api.py", "flat")?
+        place_package("/out", "flat-1.0.0")?
+        assert read_text("/out/flat/api.py")? == "flat" && !exists("/out/flat-1.0.0")
+    }
+}
+
 test "encrypted links match the bytes Go writes" {
     assert go_json(json(r#"{"b":{"z":1,"a":"x&y"},"a":"<p>"}"#)) == r#"{"a":"\u003cp\u003e","b":{"z":1,"a":"x\u0026y"}}"#
 }

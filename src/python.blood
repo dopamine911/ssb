@@ -1,0 +1,99 @@
+/// Packages Python functions with `uv` for Lambda's zip format.
+namespace ssb
+
+/// The Python version and wheel platform for a Lambda runtime such as `python3.11`.
+pub fn python_target(runtime: str, arch: str) -> (str, str) {
+    let version = runtime.replace("python", "")
+    let cpu = if arch == "arm64" { "aarch64" } else { "x86_64" }
+    let minor = std.num.parse_u64(version.replace("3.", "")) ?? 0
+    // Runtimes up to 3.11 have glibc 2.26, too old for wheels uv would pick for plain Linux.
+    let platform = if minor <= 11 { "$cpu-manylinux_2_17" } else { "$cpu-unknown-linux-gnu" }
+    (version, platform)
+}
+
+/// `project.name` in a `pyproject.toml`, or `""`.
+pub fn project_name(text: str) -> str fails { Fail } {
+    let parsed = toml.parse(text) catch { _ => fail Fail { message: "pyproject.toml is not valid TOML" } }
+    text_at(at(parse_json(toml.encode_json(parsed, false), "pyproject.toml")?, "project"), "name")
+}
+
+/// A project's name as its source archive spells it: `My-App` is `my_app`.
+pub fn module_name(name: str) -> str {
+    let out = ""
+    for part in std.text.ascii_lower_str(name).replace("-", "_").replace(".", "_").split("_") {
+        if part.is_empty() { continue }
+        if !out.is_empty() { out.push("_") }
+        out.push(part)
+    }
+    out
+}
+
+/// Where a module of `package` ends up in the bundle, given its path inside the package.
+pub fn bundled_path(package: str, path: str) -> str {
+    let nested = "src/$package/"
+    if path.starts_with(nested) { return "$package/${path[nested.len()..path.len()]}" }
+    "$package/$path"
+}
+
+/// Puts an unpacked source archive at the bundle's top level, without its version or `src` folder,
+/// so that `import package` works there.
+pub fn place_package(out: str, unpacked: str) needs { std.sys.Fs } fails { Fail } {
+    let dash = unpacked.len()
+    for i in 0..unpacked.len() { if unpacked.byte(i) == '-' { dash = i } }
+    let package = unpacked[0..dash].clone()
+    let target = "$out/$package"
+    remove_tree(target)?
+    let nested = "$out/$unpacked/src/$package"
+    let from = if exists(nested) { nested } else { "$out/$unpacked" }
+    std.sys.Fs.rename(from, target) catch { e => fail io_fail("could not place $package in the bundle", e) }
+    remove_tree("$out/$unpacked")?
+}
+
+/// Builds a Python handler into `out` and returns the handler Lambda should call.
+pub fn build_python(ctx: RpcContext, runtime: str, props: std.json.Value, handler: str, out: str) -> str
+    needs { std.sys.Process, std.sys.Fs } fails { Fail }
+{
+    let container = at(props, "container")
+    if !container.is_null() && container.as_bool() != .Some(false) {
+        fail Fail { message: "ssb does not build Python container images yet. Remove `python.container`, or deploy this app with sst $SST_VERSION." }
+    }
+    let (base, name) = split_handler(handler)
+    let file = std.path.normalize(std.path.join(ctx.root, "$base.py"))
+    if !exists(file) { fail Fail { message: "Handler not found: $handler" } }
+    let dir = parent_of(file)
+    while !exists("$dir/pyproject.toml") {
+        let up = parent_of(dir)
+        if dir == ctx.root || up == dir { fail Fail { message: "No pyproject.toml found for $handler, up to ${ctx.root}" } }
+        dir = up
+    }
+    let project = project_name(read_text("$dir/pyproject.toml")?)?
+    if project.is_empty() { fail Fail { message: "$dir/pyproject.toml has no project name" } }
+    if (try run("uv", ["--version"], "", ctx.env)) is .Err(_) {
+        fail Fail { message: "Python functions need uv. Install it from https://docs.astral.sh/uv/ and try again." }
+    }
+
+    let requirements = "$out/requirements.txt"
+    let _ = run_ok("Resolving Python packages for $handler", "uv", ["export", "--package=$project", "--output-file=$requirements", "--no-emit-workspace", "--no-dev"], ctx.root, ctx.env)?
+    let _ = run_ok("Building Python packages for $handler", "uv", ["build", "--all", "--sdist", "--out-dir=$out"], ctx.root, ctx.env)?
+    let entries = std.sys.Fs.list(out) catch { e => fail io_fail("could not list $out", e) }
+    for entry in entries {
+        if !entry.name.ends_with(".tar.gz") { continue }
+        let archive = "$out/${entry.name}"
+        let _ = run_ok("Unpacking ${entry.name}", "tar", ["-xzf", archive.clone(), "-C", out.clone()], out, ctx.env)?
+        remove_tree(archive)?
+        place_package(out, entry.name[0..entry.name.len() - ".tar.gz".len()])?
+    }
+
+    let (version, platform) = python_target(runtime, text_at(props, "architecture"))
+    let install: Vec<str> = ["pip", "install", "-r", requirements, "--target", out.clone(), "--python-platform", platform, "--python-version", version]
+    let _ = run_ok("Installing Python packages for $handler", "uv", install, out, ctx.env)?
+
+    let built = bundled_path(module_name(project), base_in(dir, file))
+    if !exists("$out/$built.py") {
+        fail Fail { message: "$handler is missing from the built package \"$project\". Check which files its build backend includes." }
+    }
+    "$built$name"
+}
+
+/// `file` relative to `dir`, without `.py`.
+priv fn base_in(dir: str, file: str) -> str { file[dir.len() + 1..file.len() - ".py".len()].clone() }
