@@ -243,6 +243,14 @@ test "a Python project's name is read and spelled as its archive spells it" {
     assert module_name("My-App.api") == "my_app_api" && module_name("a--b") == "a_b"
 }
 
+test "a Python image uses the function's version and that version's package manager" {
+    let shipped = "ARG PYTHON_VERSION=3.11\nFROM python:$${PYTHON_VERSION}\nRUN yum install -y git\n"
+    assert dockerfile_for(shipped, "3.11")? == shipped
+    assert dockerfile_for(shipped, "3.9")? == "ARG PYTHON_VERSION=3.9\nFROM python:$${PYTHON_VERSION}\nRUN yum install -y git\n"
+    assert dockerfile_for(shipped, "3.12")? == "ARG PYTHON_VERSION=3.12\nFROM python:$${PYTHON_VERSION}\nRUN dnf install -y git\n"
+    assert (try dockerfile_for("FROM python:3.11\n", "3.12")) is .Err(_)
+}
+
 test "Python handlers are found with and without a src folder" {
     assert bundled_path("functions", "src/functions/v1/api") == "functions/v1/api"
     assert bundled_path("functions", "api") == "functions/api"
