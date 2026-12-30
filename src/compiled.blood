@@ -1,0 +1,86 @@
+/// Builds functions that compile to a `bootstrap` program, which Lambda starts itself.
+namespace ssb
+
+/// The closest folder at or above `path` that holds `name`.
+pub fn folder_with(path: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    let dir = path.clone()
+    loop {
+        if exists(std.path.join(dir, name)) { return .Some(dir) }
+        let up = parent_of(dir)
+        if up == dir || up.is_empty() { return .None }
+        dir = up
+    }
+}
+
+/// `env` with each `KEY=value` in `changes` replacing any earlier value of that key.
+pub fn env_with(env: Vec<str>, changes: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for entry in env {
+        let replaced = false
+        for change in changes {
+            let key = change.split("=")[0]
+            if entry.starts_with("$key=") { replaced = true }
+        }
+        if !replaced { out.push(entry.clone()) }
+    }
+    for change in changes { out.push(change.clone()) }
+    out
+}
+
+/// What to pass to `go build` in `root`: `./` keeps a folder from being read as a standard library package.
+pub fn go_package(root: str, target: str) -> str {
+    if target == root { "." } else { "./${target[root.len() + 1..target.len()]}" }
+}
+
+/// A Rust handler as (crate path, binary): `./api/.push` is the binary `push` of `./api/`.
+/// The binary is `""` when the handler names only a path.
+pub fn rust_handler(root: str, handler: str) -> (str, str) needs { std.sys.Fs } {
+    if exists(std.path.join(root, handler)) { return (handler.clone(), "") }
+    let (base, name) = split_handler(handler)
+    (base, name.replace(".", ""))
+}
+
+/// Compiles a Rust handler to `out/bootstrap`.
+pub fn build_rust(ctx: RpcContext, arch: str, handler: str, out: str) -> str
+    needs { std.sys.Process, std.sys.Fs } fails { Fail }
+{
+    let (path, named) = rust_handler(ctx.root, handler)
+    let target = std.path.normalize(std.path.join(ctx.root, path))
+    if !exists(target) { fail Fail { message: "Handler not found: $handler" } }
+    let root = match folder_with(target, "Cargo.toml") {
+        .Some(dir) => dir
+        .None => fail Fail { message: "No Cargo.toml found for $handler, in its folder or above" }
+    }
+    let binary = if named.is_empty() { toml_name(read_text("$root/Cargo.toml")?, "$root/Cargo.toml", "package")? } else { named }
+    if binary.is_empty() { fail Fail { message: "$root/Cargo.toml has no package. Point the handler at one of the workspace's crates." } }
+    let tool = try run("cargo", ["lambda", "--version"], root, ctx.env)
+    let ready = match tool { .Ok(said) => succeeded(said), .Err(_) => false }
+    if !ready { fail Fail { message: "Rust functions need Rust and Cargo Lambda. Install them from https://www.cargo-lambda.info and try again." } }
+
+    // Built straight into `out`: a workspace's crates share a `target` folder elsewhere.
+    let cpu = if arch == "arm64" { "--arm64" } else { "--x86-64" }
+    let args: Vec<str> = ["lambda", "build", "--release", cpu, "--bin", binary.clone(), "--lambda-dir", out.clone(), "--flatten", binary]
+    let _ = run_ok("Building $handler", "cargo", args, root, ctx.env)?
+    if !exists("$out/bootstrap") { fail Fail { message: "Cargo Lambda built $handler without a bootstrap file" } }
+    "bootstrap"
+}
+
+/// Compiles a Go handler, a folder or a `.go` file, to `out/bootstrap`.
+pub fn build_go(ctx: RpcContext, arch: str, handler: str, out: str) -> str
+    needs { std.sys.Process, std.sys.Fs } fails { Fail }
+{
+    let target = std.path.normalize(std.path.join(ctx.root, handler))
+    if !exists(target) { fail Fail { message: "Handler not found: $handler" } }
+    let root = match folder_with(target, "go.mod") {
+        .Some(dir) => dir
+        .None => fail Fail { message: "No go.mod found for $handler, in its folder or above" }
+    }
+    if (try run("go", ["version"], "", ctx.env)) is .Err(_) {
+        fail Fail { message: "Go functions need Go. Install it from https://go.dev/dl/ and try again." }
+    }
+    let cpu = if arch == "arm64" { "arm64" } else { "amd64" }
+    let env = env_with(ctx.env, ["CGO_ENABLED=0", "GOOS=linux", "GOARCH=$cpu"])
+    let args: Vec<str> = ["build", "-ldflags", "-s -w", "-o", "$out/bootstrap", go_package(root, target)]
+    let _ = run_ok("Building $handler", "go", args, root, env)?
+    "bootstrap"
+}

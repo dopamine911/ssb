@@ -271,6 +271,42 @@ test "Python handlers are found with and without a src folder" {
     }
 }
 
+test "a Go handler is built from the closest go.mod" {
+    provide { std.sys.MemFs } {
+        make_dirs("/app/api/cmd/web")?
+        write_text("/app/go.mod", "module app")?
+        write_text("/app/api/go.mod", "module api")?
+        write_text("/app/api/cmd/web/main.go", "package main")?
+        assert folder_with("/app/api/cmd/web", "go.mod") == .Some("/app/api")
+        assert folder_with("/app/api/cmd/web/main.go", "go.mod") == .Some("/app/api")
+        assert folder_with("/app/api", "go.mod") == .Some("/app/api")
+        assert folder_with("/app/other", "go.mod") == .Some("/app")
+        assert folder_with("/app/api", "Cargo.toml") is .None
+    }
+    assert go_package("/app/api", "/app/api") == "."
+    assert go_package("/app/api", "/app/api/cmd/web") == "./cmd/web"
+    assert go_package("/app/api", "/app/api/main.go") == "./main.go"
+}
+
+test "a Rust handler names a crate and maybe one of its binaries" {
+    provide { std.sys.MemFs } {
+        make_dirs("/app/crates/api.v2")?
+        assert rust_handler("/app", "./") == ("./", "")
+        assert rust_handler("/app", "./crates/api.v2/") == ("./crates/api.v2/", "")
+        assert rust_handler("/app", "crates/api.v2") == ("crates/api.v2", "")
+        assert rust_handler("/app", "./.push") == ("./", "push")
+        assert rust_handler("/app", "crates/api.v2/.pop") == ("crates/api.v2/", "pop")
+        assert rust_handler("/app", "crates.push") == ("crates", "push")
+    }
+    assert toml_name("[workspace]\nmembers = [\"a\"]\n", "Cargo.toml", "package")? == ""
+    assert toml_name("[package]\nname = \"my-api\"\n[[bin]]\nname = \"push\"\n", "Cargo.toml", "package")? == "my-api"
+}
+
+test "build settings replace the user's own, and only those" {
+    let env = env_with(["GOOS=darwin", "GOOSE=1", "PATH=/bin", "GOARCH=arm64"], ["GOOS=linux", "GOARCH=amd64"])
+    assert env == ["GOOSE=1", "PATH=/bin", "GOOS=linux", "GOARCH=amd64"]
+}
+
 test "encrypted links match the bytes Go writes" {
     assert go_json(json(r#"{"b":{"z":1,"a":"x&y"},"a":"<p>"}"#)) == r#"{"a":"\u003cp\u003e","b":{"z":1,"a":"x\u0026y"}}"#
 }

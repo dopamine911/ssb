@@ -12,9 +12,12 @@ pub fn python_target(runtime: str, arch: str) -> (str, str) {
 }
 
 /// `project.name` in a `pyproject.toml`, or `""`.
-pub fn project_name(text: str) -> str fails { Fail } {
-    let parsed = toml.parse(text) catch { _ => fail Fail { message: "pyproject.toml is not valid TOML" } }
-    text_at(at(parse_json(toml.encode_json(parsed, false), "pyproject.toml")?, "project"), "name")
+pub fn project_name(text: str) -> str fails { Fail } { toml_name(text, "pyproject.toml", "project")? }
+
+/// `name` in a table of the TOML file `file`, or `""`.
+pub fn toml_name(text: str, file: str, table: str) -> str fails { Fail } {
+    let parsed = toml.parse(text) catch { _ => fail Fail { message: "$file is not valid TOML" } }
+    text_at(at(parse_json(toml.encode_json(parsed, false), file)?, table), "name")
 }
 
 /// A project's name as its source archive spells it: `My-App` is `my_app`.

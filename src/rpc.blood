@@ -40,6 +40,7 @@ pub layer RpcRoutes: http.Exchange {
 
 priv fn function_permits(ctx: RpcContext) -> std.sync.Semaphore { std.sync.Semaphore.new(ctx.function_builds) }
 priv fn command_permits(ctx: RpcContext) -> std.sync.Semaphore { std.sync.Semaphore.new(ctx.commands) }
+priv fn rust_permit() -> std.sync.Semaphore { std.sync.Semaphore.new(1) }
 priv fn no_regions() -> std.sync.Mutex<Map<str, str>> { std.sync.Mutex.new(Map.new<str, str>()) }
 
 pub layer RpcWorker(ctx: RpcContext): http.WorkerHandler
@@ -47,6 +48,8 @@ pub layer RpcWorker(ctx: RpcContext): http.WorkerHandler
 {
     let functions: std.sync.Semaphore = function_permits(ctx)
     let commands: std.sync.Semaphore = command_permits(ctx)
+    // Cargo Lambda fails when two first builds fill its cache at once.
+    let rust: std.sync.Semaphore = rust_permit()
     let regions: std.sync.Mutex<Map<str, str>> = no_regions()
 
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
@@ -57,7 +60,11 @@ pub layer RpcWorker(ctx: RpcContext): http.WorkerHandler
         let input: std.json.Value = params.get(0) ?? .Null
         let method = text_at(call, "method")
         let answer: Result<std.json.Value, Fail> = match method {
-            "Runtime.Build" => functions.with_permit(1) { try build_function(ctx, input) }
+            "Runtime.Build" => if text_at(input, "runtime") == "rust" {
+                rust.with_permit(1) { functions.with_permit(1) { try build_function(ctx, input) } }
+            } else {
+                functions.with_permit(1) { try build_function(ctx, input) }
+            }
             "Resource.Run.Create" => commands.with_permit(1) { try run_command(ctx, input, "{\"id\":\"run\",\"outs\":{}}") }
             "Resource.Run.Update" => commands.with_permit(1) { try run_command(ctx, at(input, "news"), "{\"outs\":{}}") }
             // Held across the call, so two components can't both create a region's buckets.
@@ -135,8 +142,8 @@ priv fn build_function(ctx: RpcContext, input: std.json.Value) -> std.json.Value
     let maps: Vec<str> = []
     let runtime = text_at(input, "runtime")
     if bundle.is_empty() {
-        if !runtime.starts_with("node") && !runtime.starts_with("python") {
-            fail Fail { message: "ssb builds Node.js and Python functions only, not \"$runtime\". Deploy this app with sst $SST_VERSION, or pass a prebuilt `bundle`." }
+        if !runtime.starts_with("node") && !runtime.starts_with("python") && runtime != "go" && runtime != "rust" {
+            fail Fail { message: "ssb builds Node.js, Python, Go and Rust functions only, not \"$runtime\". Deploy this app with sst $SST_VERSION, or pass a prebuilt `bundle`." }
         }
         out = "${ctx.work}/artifacts/${text_at(input, "functionID")}-src"
         remove_tree(out)?
@@ -144,7 +151,11 @@ priv fn build_function(ctx: RpcContext, input: std.json.Value) -> std.json.Value
         // The mode ends up in the zip, and so in the code hash: 0755, as SST creates it.
         std.sys.Fs.create_dir_mode(out, 493) catch { e => fail io_fail("could not create $out", e) }
     }
-    if bundle.is_empty() && runtime.starts_with("python") {
+    if bundle.is_empty() && runtime == "go" {
+        handler = build_go(ctx, text_at(at(input, "properties"), "architecture"), handler, out)?
+    } else if bundle.is_empty() && runtime == "rust" {
+        handler = build_rust(ctx, text_at(at(input, "properties"), "architecture"), handler, out)?
+    } else if bundle.is_empty() && runtime.starts_with("python") {
         let container = at(input, "isContainer").as_bool() == .Some(true)
         handler = build_python(ctx, runtime, at(input, "properties"), container, handler, out)?
     } else if bundle.is_empty() {
