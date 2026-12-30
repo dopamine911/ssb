@@ -55,6 +55,7 @@ It doesn't generate Python or Ruby types.
 - Files with a cache header are uploaded only when they change. `sst` uploads them on every update that touches the site's files.
 - Router and key-value updates give up after 100 conflicts with other deploys. `sst` retries forever.
 - Shared buckets are created only when AWS confirms the account has no SST bootstrap, not when the check fails.
+- A function's URL is created before its permissions. `sst` 4.9.3 creates them together, and AWS can refuse that with a 409.
 
 `StaticSite`, `Router` and `Nextjs` (Next.js 14.2) are tested on AWS. Other server-rendered sites, `Vector`, hosted zone lookups and the RDS role lookup use ported code that has not run against AWS yet.
 
@@ -109,7 +110,7 @@ module.exports = {
 
 ## Develop
 
-`blood test` runs the tests. `src/engine.blood` drives Pulumi, `src/rpc.blood` answers the components, `src/resources.blood` holds the AWS helpers, `src/aws.blood` calls the `aws` CLI, `src/home.blood` stores state, `src/project.blood` loads the app, and `js/build.mjs` runs esbuild; re-run `scripts/setup.sh` after changing it.
+`blood test` runs the tests. `src/engine.blood` drives Pulumi, `src/rpc.blood` answers the components, `src/resources.blood` holds the AWS helpers, `src/aws.blood` calls the `aws` CLI, `src/home.blood` stores state, `src/project.blood` loads the app, `js/build.mjs` runs esbuild, and `js/patch-platform.mjs` applies `ssb`'s fixes to SST's components; re-run `scripts/setup.sh` after changing either.
 
 All AWS calls go through the `AwsApi` service. Tests provide `AwsApi.Fake` from `src/aws_tests.blood`, an in-memory AWS that can fail any call (`FakeAws.fail_on`) or let another deploy write at a chosen moment (`FakeAws.rival`).
 

@@ -307,6 +307,18 @@ test "build settings replace the user's own, and only those" {
     assert env == ["GOOSE=1", "PATH=/bin", "GOOS=linux", "GOARCH=amd64"]
 }
 
+test "components without this version's fixes are replaced" {
+    provide { std.sys.MemFs } {
+        make_dirs("/app/.sst/platform")?
+        write_text("/app/.sst/platform/version", SST_VERSION)?
+        assert !has_fixes("/app/.sst/platform")?
+        write_text("/app/.sst/platform/ssb-revision", "0")?
+        assert !has_fixes("/app/.sst/platform")?
+        write_text("/app/.sst/platform/ssb-revision", "1")?
+        assert has_fixes("/app/.sst/platform")?
+    }
+}
+
 test "encrypted links match the bytes Go writes" {
     assert go_json(json(r#"{"b":{"z":1,"a":"x&y"},"a":"<p>"}"#)) == r#"{"a":"\u003cp\u003e","b":{"z":1,"a":"x\u0026y"}}"#
 }
