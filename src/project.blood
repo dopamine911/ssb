@@ -36,6 +36,16 @@ pub struct Session {
     pub component_env: Vec<str>
 }
 
+/// The revision of ssb's fixes to SST's components, as in scripts/setup.sh.
+const PLATFORM_REVISION: str = "1"
+
+/// Whether a copy of SST's components has the fixes this ssb expects. SST's own copies have none.
+pub fn has_fixes(platform: str) -> bool needs { std.sys.Fs } fails { Fail } {
+    let marker = "$platform/ssb-revision"
+    if !exists(marker) { return false }
+    read_text(marker)? == PLATFORM_REVISION
+}
+
 pub fn is_name_byte(b: u8) -> bool {
     (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-'
 }
@@ -395,6 +405,9 @@ pub fn open_session(env: Vec<str>, cwd: str, config_flag: str, stage_flag: str) 
     if !exists("$data/platform/package.json") || !exists("$data/tools/build.mjs") || !exists("$data/pulumi/pulumi") {
         fail Fail { message: "ssb is not set up yet. Run scripts/setup.sh from the ssb repository." }
     }
+    if !has_fixes("$data/platform")? {
+        fail Fail { message: "This version of ssb needs newer components. Run scripts/setup.sh from the ssb repository again." }
+    }
 
     let p = Project { root, config: path, work, data, user: "$config_home/sst", env: own, app: .Null, name: "", stage: stage.clone() }
     p.app = normalize_app(evaluate_app(p)?, stage)?
@@ -402,7 +415,7 @@ pub fn open_session(env: Vec<str>, cwd: str, config_flag: str, stage_flag: str) 
     load_dotenv(mut p.env, "${p.root}/.env", false)?
 
     let platform = "${p.work}/platform"
-    let current = exists("$platform/version") && (read_text("$platform/version")? == SST_VERSION)
+    let current = exists("$platform/version") && (read_text("$platform/version")? == SST_VERSION) && has_fixes(platform)?
     if !current {
         std.sys.Stdio.eprintln("Upgrading project...")
         remove_tree(platform)?
