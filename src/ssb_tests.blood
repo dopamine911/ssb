@@ -288,6 +288,20 @@ test "a Go handler is built from the closest go.mod" {
     assert go_package("/app/api", "/app/api/main.go") == "./main.go"
 }
 
+test "a Rust handler names a crate and maybe one of its binaries" {
+    provide { std.sys.MemFs } {
+        make_dirs("/app/crates/api.v2")?
+        assert rust_handler("/app", "./") == ("./", "")
+        assert rust_handler("/app", "./crates/api.v2/") == ("./crates/api.v2/", "")
+        assert rust_handler("/app", "crates/api.v2") == ("crates/api.v2", "")
+        assert rust_handler("/app", "./.push") == ("./", "push")
+        assert rust_handler("/app", "crates/api.v2/.pop") == ("crates/api.v2/", "pop")
+        assert rust_handler("/app", "crates.push") == ("crates", "push")
+    }
+    assert toml_name("[workspace]\nmembers = [\"a\"]\n", "Cargo.toml", "package")? == ""
+    assert toml_name("[package]\nname = \"my-api\"\n[[bin]]\nname = \"push\"\n", "Cargo.toml", "package")? == "my-api"
+}
+
 test "build settings replace the user's own, and only those" {
     let env = env_with(["GOOS=darwin", "GOOSE=1", "PATH=/bin", "GOARCH=arm64"], ["GOOS=linux", "GOARCH=amd64"])
     assert env == ["GOOSE=1", "PATH=/bin", "GOOS=linux", "GOARCH=amd64"]
