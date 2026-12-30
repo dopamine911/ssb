@@ -1,0 +1,625 @@
+/// Running Pulumi for deploy, diff, refresh and remove, and keeping its state safe while it runs.
+namespace ssb
+
+pub struct RunInput {
+    /// `deploy`, `diff`, `refresh` or `remove`.
+    pub command: str
+    pub target: Vec<str>
+    pub exclude: Vec<str>
+    /// Deploy resources as `sst dev` would.
+    pub dev: bool
+}
+
+/// What a finished stage contains, with secrets in plain text.
+pub struct Completed {
+    pub resources: Vec<std.json.Value>
+    pub versions: std.json.Value
+    pub links: std.json.Value
+    pub outputs: std.json.Value
+    pub hints: std.json.Value
+}
+
+pub struct Report {
+    pub problems: Vec<Problem>
+    /// Metadata of every changed resource, for `diff`.
+    pub changes: Vec<std.json.Value>
+}
+
+/// One Pulumi working directory: `.sst/pulumi/<id>`.
+struct Workdir {
+    path: str
+    state: str
+    events: str
+    stack: str
+    env: Vec<str>
+}
+
+const SECRET_MARK: str = "4dabf18193072939515e22adb298388d"
+
+/// `v` with Pulumi's secret wrappers replaced by the values they hold.
+pub fn reveal(v: std.json.Value) -> std.json.Value {
+    match v {
+        .Object { keys, values } => {
+            if v.get_view(SECRET_MARK) is .Some(_) && v.get_view("plaintext") is .Some(text) {
+                return std.json.Value.parse(text.as_str() ?? "null") ?? .Null
+            }
+            let out = std.json.object()
+            for i in 0..keys.len() { out.push(keys[i], reveal(values[i])) }
+            out.finish()
+        }
+        .List { items } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() { out.push(reveal(items[i])) }
+            list_of(move out)
+        }
+        _ => v.clone()
+    }
+}
+
+priv fn list_of(move items: Vec<std.json.Value>) -> std.json.Value { std.json.Value.List { items: items.items } }
+
+/// Reads what SST records in a stack: component versions, links, hints and outputs.
+pub fn read_completed(deployment: std.json.Value) -> Completed {
+    let resources: Vec<std.json.Value> = []
+    let versions: std.json.Value = std.json.object().finish()
+    let links: std.json.Value = std.json.object().finish()
+    let hints: std.json.Value = std.json.object().finish()
+    let outputs: std.json.Value = std.json.object().finish()
+    for resource in items_of(at(deployment, "resources")) {
+        let urn = text_at(resource, "urn")
+        let kind = text_at(resource, "type")
+        let outs = reveal(at(resource, "outputs"))
+        if kind == "sst:sst:Version" {
+            if at(outs, "version").as_u64() is .Some(n) {
+                versions = with_key(versions, text_at(outs, "target"), std.json.Value.from_u64(n))
+            }
+        } else if kind.starts_with("sst:") && versions.get_view(urn_name(urn)) is .None {
+            versions = with_key(versions, urn_name(urn), std.json.Value.from_u64(1))
+        }
+        if kind == "sst:sst:LinkRef" && at(outs, "properties").is_object() {
+            links = with_key(links, text_at(outs, "target"), at(outs, "properties"))
+        }
+        if outs.get_view("_hint") is .Some(hint) {
+            if hint.is_str() { hints = with_key(hints, urn, hint.to_owned()) }
+        }
+        if kind == "pulumi:pulumi:Stack" {
+            for key in keys_of(outs) {
+                if !key.starts_with("_") { outputs = with_key(outputs, key, at(outs, key)) }
+            }
+        }
+        resources.push(with_key(resource, "outputs", outs))
+    }
+    Completed { resources, versions, links, outputs, hints }
+}
+
+priv fn export_stack(p: Project, w: Workdir) -> Completed needs { std.sys.Process } fails { Fail } {
+    let text = run_ok("Reading the stage's state", pulumi_path(p), ["stack", "export", "--show-secrets", "--stack", w.stack.clone()], w.path, w.env)?
+    read_completed(at(parse_json(text, "pulumi stack export")?, "deployment"))
+}
+
+pub fn pulumi_path(p: Project) -> str {
+    let own = env_get(p.env, "SST_PULUMI_PATH")
+    if own.is_empty() { "${p.data}/pulumi/pulumi" } else { own }
+}
+
+/// `--config` arguments for every provider option Pulumi understands.
+pub fn provider_config(providers: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for provider in keys_of(providers) {
+        let args = at(providers, provider)
+        for key in keys_of(args) {
+            if key == "package" { continue }
+            let value = at(args, key)
+            let text = if value.as_str() is .Some(s) { s } else if value.is_object() || value.is_array() { value.encode() } else { continue }
+            out.push("--config")
+            out.push("$provider:$key=$text")
+        }
+    }
+    out
+}
+
+priv fn find_urn(resources: Vec<std.json.Value>, name: str) -> str fails { Fail } {
+    for r in resources {
+        let urn = text_at(r, "urn")
+        if urn_name(urn) == name { return urn }
+    }
+    fail Fail { message: "Target not found: $name" }
+}
+
+pub fn pulumi_args(input: RunInput, stack: str, events: str, providers: std.json.Value, resources: Vec<std.json.Value>) -> Vec<str> fails { Fail } {
+    let args: Vec<str> = match input.command {
+        "deploy" => ["up", "--yes", "-f"]
+        "remove" => ["destroy", "--yes", "-f"]
+        "refresh" => ["refresh", "--yes", "--run-program"]
+        _ => ["preview"]
+    }
+    for a in ["--stack", stack.clone(), "--non-interactive", "--event-log", events.clone()] { args.push(a.clone()) }
+    if input.command != "remove" {
+        for a in provider_config(providers) { args.push(a.clone()) }
+    }
+    for name in input.target {
+        args.push("--target")
+        args.push(find_urn(resources, name)?)
+    }
+    if !input.target.is_empty() { args.push("--target-dependents") }
+    for name in input.exclude {
+        args.push("--exclude")
+        args.push(find_urn(resources, name)?)
+    }
+    if !input.exclude.is_empty() { args.push("--exclude-dependents") }
+    args
+}
+
+/// SST needs a state refresh before a stage moves from AWS provider v6 to v7.
+priv fn check_upgrade(p: Project, resources: Vec<std.json.Value>) fails { Fail } {
+    for r in resources {
+        // After a refresh both versions can be present, the current one first.
+        if text_at(r, "type") != "pulumi:providers:aws" { continue }
+        let have = text_at(at(r, "outputs"), "version")
+        if !have.starts_with("6.") { return }
+        for entry in p.providers {
+            if entry.name == "aws" && !older(entry.version, "7.0.0") {
+                fail Fail { message: "Detected AWS provider upgrade from v6 to v7\n\nA one-time state migration is required before you can deploy.\n\n1. Run `ssb diff` to preview changes\n2. Run `ssb refresh` to migrate state (repeat for each stage)\n3. Run `ssb deploy`\n\nMigration guide: https://sst.dev/docs/migrate-from-v3" }
+            }
+        }
+        return
+    }
+}
+
+/// Bundles `sst.config.ts` with the components and providers as globals.
+priv fn build_program(p: Project, input: RunInput, versions: std.json.Value, outfile: str) -> Built
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Fail }
+{
+    let paths = std.json.object()
+    paths.push("home", str_value(p.user))
+    paths.push("root", str_value(p.root))
+    paths.push("work", str_value(p.work))
+    paths.push("platform", str_value("${p.work}/platform"))
+    let cli_info = std.json.object()
+    cli_info.push("command", str_value(input.command))
+    cli_info.push("dev", .Bool(input.dev))
+    cli_info.push("paths", paths.finish())
+    cli_info.push("state", with_key(.Null, "version", versions))
+    let define = std.json.object()
+    define.push("$$app", str_value(p.app.encode()))
+    define.push("$$cli", str_value(cli_info.finish().encode()))
+    define.push("$$dev", str_value("${input.dev}"))
+    let globals = ""
+    for entry in p.providers { globals.push("import * as ${entry.alias} from \"${entry.package}\";\n") }
+    globals.push("import * as sst from ${std.json.encode("${p.work}/platform/src/components")};")
+    let spec = std.json.object()
+    spec.push("kind", str_value("program"))
+    spec.push("root", str_value(p.root))
+    spec.push("outfile", str_value(outfile))
+    spec.push("banner", str_value(""))
+    spec.push("globals", str_value(globals))
+    spec.push("define", define.finish())
+    spec.push("inject", str_list(["${p.work}/platform/src/shim/run.js"])?)
+    spec.push("code", str_value("""
+import { run } from ${std.json.encode("${p.work}/platform/src/auto/run.ts")};
+import mod from ${std.json.encode(p.config)};
+const result = await run(mod.run);
+export default result;
+"""))
+    let built = build_js(p.data, p.work, p.root, p.env, spec.finish())?
+    if !built.errors.is_empty() { fail Fail { message: std.text.join(built.errors, "\n") } }
+    built
+}
+
+/// Runs a stack command from lock to unlock.
+pub fn run_stack(s: Session, input: RunInput, mut ui: Ui) -> Report
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks }
+    fails { Fail }
+{
+    let p = s.project.clone()
+    if input.command == "remove" && bool_at(p.app, "protect") {
+        fail Fail { message: "Cannot remove protected stage. To remove a protected stage edit your sst.config.ts and remove the `protect` property." }
+    }
+    // Opened before any thread or child starts, so Ctrl-C can't kill ssb while it holds the lock.
+    let signals = std.sys.Signals.open([.Int, .Term]) catch { e => fail io_fail("could not watch for Ctrl-C", e) }
+    defer signals.close() ?? ()
+    let run_id = env_get(p.env, "SST_RUN_ID")
+    if input.command == "diff" {
+        let update = Update { id: descending_id()?, command: "diff", started: now_text(), run_id }
+        let kept = false
+        return run_locked(s, input, update, signals, mut ui, mut kept)?
+    }
+    let update = s.home.lock(p.name, p.stage, input.command, run_id)?
+    let keep_lock = false
+    let result = try run_locked(s, input, update, signals, mut ui, mut keep_lock)
+    if !keep_lock { s.home.remove("lock", p.name, p.stage)? }
+    match move result {
+        .Ok(report) => report
+        .Err(e) => fail e
+    }
+}
+
+priv fn run_locked(s: Session, input: RunInput, update: Update, signals: std.sys.SignalWatcher, mut ui: Ui, mut keep_lock: bool) -> Report
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks }
+    fails { Fail }
+{
+    let p = s.project.clone()
+    let path = "${p.work}/pulumi/${update.id}"
+    let stacks = "$path/.pulumi/stacks/${p.name}"
+    make_dirs(stacks)?
+    // Kept when the state in it could not be saved; see below.
+    defer { if !keep_lock { std.sys.Fs.remove_tree(path) ?? () } }
+
+    let creates = input.command == "deploy" || input.command == "diff"
+    let passphrase = if creates { s.home.ensure_passphrase(p.name, p.stage, env_get(p.env, "SST_PASSPHRASE"))? } else { s.home.passphrase(p.name, p.stage)? ?? "" }
+
+    let env = p.env.clone()
+    env_set(mut env, "PULUMI_CONFIG_PASSPHRASE", passphrase)
+    env_set(mut env, "PULUMI_SKIP_UPDATE_CHECK", "true")
+    env_set(mut env, "PULUMI_BACKEND_URL", "file://$path")
+    env_set(mut env, "PULUMI_DEBUG_COMMANDS", "true")
+    env_set(mut env, "PULUMI_IGNORE_AMBIENT_PLUGINS", "true")
+    env_set(mut env, "PULUMI_HOME", p.user)
+    let w = Workdir { path: path.clone(), state: "$stacks/${p.stage}.json", events: "$path/eventlog.json", stack: "organization/${p.name}/${p.stage}", env }
+
+    let outfile = "${p.work}/platform/sst.config.${update.id}.mjs"
+    write_text("$path/Pulumi.yaml", "name: ${p.name}\nruntime: nodejs\nmain: $outfile\n")?
+    match s.home.read("app", p.name, p.stage)? {
+        .Some(bytes) => write_private(w.state, bytes)?
+        .None => {
+            if !creates { fail Fail { message: "Stage not found" } }
+            let _ = run_ok("Creating the stage", pulumi_path(p), ["stack", "init", w.stack.clone()], path, w.env)?
+        }
+    }
+    let before = export_stack(p, w)?
+    if input.command == "deploy" { check_upgrade(p, before.resources)? }
+    let args = pulumi_args(input, w.stack, w.events, at(p.app, "providers"), before.resources)?
+
+    let built = build_program(p, input, before.versions, outfile)?
+    defer remove_files(built.files)
+
+    let fallback = s.home.secrets(p.name, FALLBACK)?
+    let own = s.home.secrets(p.name, p.stage)?
+    for item in s.component_env {
+        let eq = item.find("=") ?? continue
+        env_set(mut w.env, item[0..eq], item[eq + 1..item.len()])
+    }
+    for key in keys_of(fallback) { env_set(mut w.env, "SST_SECRET_$key", text_at(fallback, key)) }
+    for key in keys_of(own) { env_set(mut w.env, "SST_SECRET_$key", text_at(own, key)) }
+    let node_options = "${env_get(p.env, "NODE_OPTIONS")} --enable-source-maps --no-deprecation --no-warnings"
+    env_set(mut w.env, "NODE_OPTIONS", node_options.trim())
+
+    if (std.sys.Signals.try_recv(signals) ?? .None) is .Some(_) { fail Fail { message: "Interrupted" } }
+    ui.header(p.name, p.stage)
+    let outcome = with_rpc(s, w, args, input, update, signals, mut ui)?
+
+    let after = export_stack(p, w)?
+    write_types(p, after.links)?
+    let saved = try {
+        if input.command != "diff" { save_final(s, w, update, outcome.problems)? }
+    }
+    if saved is .Err(e) {
+        // Unlocking now would let the next deploy start from old state and lose these resources.
+        keep_lock = true
+        fail Fail { message: "${e.message}\n\nThe new state could not be saved. The stage stays locked and the state is kept in\n   ${w.state}\nCopy it to ${state_key("app", p.name, p.stage)} in the state home, then run `ssb unlock`." }
+    }
+    write_text("${p.work}/outputs.json", after.outputs.encode())?
+    if input.command == "remove" && after.resources.len() == 0 { s.home.cleanup(p.name, p.stage)? }
+    finish_output(ui, outcome, after)
+    if !outcome.problems.is_empty() || !outcome.finished || !outcome.clean_exit { fail Fail { message: "" } }
+    Report { problems: outcome.problems.clone(), changes: outcome.changes.clone() }
+}
+
+priv fn save_final(s: Session, w: Workdir, update: Update, problems: Vec<Problem>)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Fail }
+{
+    let p = s.project.clone()
+    let state = read_text(w.state)?
+    let _ = parse_json(state, "the new state, so it was not uploaded:")?
+    s.home.write("app", p.name, p.stage, state)?
+    s.home.write("snapshot", p.name, "${p.stage}/${update.id}", state)?
+    if exists(w.events) { s.home.write("eventlog", p.name, "${p.stage}/${update.id}", read_text(w.events)?)? }
+    s.home.put_update(p.name, p.stage, update, now_text(), problems)?
+}
+
+pub struct Outcome {
+    pub problems: Vec<Problem>
+    pub changes: Vec<std.json.Value>
+    /// Pulumi reported a summary, so it was not cut short.
+    pub finished: bool
+    pub clean_exit: bool
+}
+
+/// Runs Pulumi beside the RPC server its program calls back into.
+priv fn with_rpc(s: Session, w: Workdir, args: Vec<str>, input: RunInput, update: Update, signals: std.sys.SignalWatcher, mut ui: Ui) -> Outcome
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks }
+    fails { Fail }
+{
+    let p = s.project.clone()
+    let ctx = RpcContext {
+        root: p.root, work: p.work, data: p.data, env: p.env,
+        aws: s.aws.clone(),
+        function_builds: limit(s.project.env, "SST_BUILD_CONCURRENCY_FUNCTION", limit(s.project.env, "SST_BUILD_CONCURRENCY", 4)),
+        commands: limit(s.project.env, "SST_BUILD_CONCURRENCY_SITE", 1),
+    }
+    let workers = std.num.min(16, http.WorkerPool.max_workers())
+    let pool = http.WorkerPool.new(http.WorkerConfig { workers, offload: http.OffloadOptions { max_in_flight: 4096 } }) catch {
+        _ => fail Fail { message: "could not start the component server's workers" }
+    }
+    defer pool.release()
+    let port = std.sync.Atomic.new<u32>(0)
+    let result: Result<Outcome, Fail> = provide { http.SseHub.None, RpcWorker(ctx) } {
+        scope {
+            let working = fork { pool.run() }
+            defer pool.close()
+            let serving = fork { serve_rpc(pool, port) }
+            let r = try drive(s, w, args, input, update, port, signals, mut ui)
+            serving.cancel()
+            pool.close()
+            let _ = working.join()
+            r
+        }
+    }
+    match move result {
+        .Ok(outcome) => outcome
+        .Err(e) => fail e
+    }
+}
+
+priv fn limit(env: Vec<str>, key: str, fallback: u64) -> u64 {
+    let n = std.num.parse_u64(env_get(env, key)) ?? return fallback
+    if n == 0 { fallback } else { n }
+}
+
+const SIGINT: i32 = 2
+const PUSH_EVERY_NS: u64 = 2_000_000_000
+const REREAD_EVERY_NS: u64 = 5_000_000_000
+
+/// Starts Pulumi and follows its event log until it exits. Once Pulumi has started this never
+/// fails: whatever happens, its state still has to be saved.
+priv fn drive(s: Session, w: Workdir, args: Vec<str>, input: RunInput, update: Update, port: std.sync.Atomic<u32>, signals: std.sys.SignalWatcher, mut ui: Ui) -> Outcome
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Signals }
+    fails { Fail }
+{
+    while port.load(.Acquire) == 0 { sleep_ms(1) }
+    let bound = port.load(.Acquire)
+    if bound == 1 { fail Fail { message: "could not start the component server" } }
+    let p = s.project.clone()
+    let env = w.env.clone()
+    env_set(mut env, "SST_SERVER", "http://127.0.0.1:$bound")
+    let stderr_path = "${p.work}/log/pulumi.err.log"
+    write_text(w.events, "")?
+    let cmd = std.sys.Command { args: args.clone(), cwd: w.path.clone(), env: .Some(env), ..std.sys.command(pulumi_path(p)) }
+    // Its own group: a terminal's Ctrl-C must reach Pulumi once, through ssb.
+    let options = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .File { path: "${p.work}/log/pulumi.log", append: false },
+        stderr: .File { path: stderr_path.clone(), append: false },
+        own_group: true,
+        ..std.sys.SpawnOptions.piped()
+    }
+    let child = std.sys.spawn_io(cmd, options) catch { e => fail io_fail("could not start Pulumi", e) }
+    let pid = child.pid().to_u64()
+
+    let out = Outcome { problems: [], changes: [], finished: false, clean_exit: false }
+    let tail = Tail { path: w.events.clone(), at: 0, rest: std.bytes.Bytes.new() }
+    let pushed: u64 = 0
+    let last_push = std.sys.Clock.now()
+    let dirty = false
+    let interrupted = false
+    let exited = false
+    while true {
+        // Checked before reading, so the read that follows sees everything Pulumi wrote.
+        if !exited { exited = (child.try_wait() ?? .None) is .Some(_) }
+        let lines = tail.read()
+        for line in lines {
+            let event = std.json.Value.parse(line) ?? continue
+            ui.show(event, std.sys.Clock.now())
+            if collect(event, mut out) { dirty = true }
+        }
+        if (std.sys.Signals.try_recv(signals) ?? .None) is .Some(_) {
+            if !interrupted { say("\nInterrupting. Waiting for running operations to finish; press Ctrl-C again to stop them.") }
+            interrupted = true
+            std.sys.Process.kill(pid, SIGINT) ?? ()
+        }
+        let idle = std.sys.Clock.now() - last_push
+        if input.command != "diff" && !exited && ((dirty && idle > PUSH_EVERY_NS) || idle > REREAD_EVERY_NS) {
+            pushed = push_partial(s, w, pushed)
+            dirty = false
+            last_push = std.sys.Clock.now()
+        }
+        if exited && lines.is_empty() { break }
+        if lines.is_empty() { sleep_ms(100) }
+    }
+    out.clean_exit = (child.close_exit() ?? .Unknown) is .Code(0)
+    if !out.finished && !interrupted && out.problems.is_empty() {
+        let said = (read_text(stderr_path) ?? "").trim()
+        if said.contains("snapshot integrity") {
+            out.problems.push(Problem { urn: "", message: "Your app state is corrupted. Run `sst state repair` to fix it." })
+        } else if !said.is_empty() {
+            out.problems.push(Problem { urn: "", message: said.lines()[0].replace("error: ", "") })
+        }
+    }
+    out
+}
+
+/// Follows a file another process appends lines to.
+struct Tail { path: str, at: u64, rest: std.bytes.Bytes }
+
+priv fn Tail.read(mut t: Tail) -> Vec<str> needs { std.sys.Fs } {
+    let lines: Vec<str> = []
+    let fd = std.sys.Fs.open(t.path, .Read) ?? return lines
+    defer std.sys.Fs.close_quiet(move fd)
+    let got = std.sys.Fs.read_at(fd, t.at, 4_194_304, mut t.rest) ?? 0
+    t.at += got
+    let from: u64 = 0
+    for i in 0..t.rest.len() {
+        if t.rest.view_of()[i] == '\n' {
+            lines.push(std.text.from_utf8_lossy(t.rest.view_of()[from..i]))
+            from = i + 1
+        }
+    }
+    // An unfinished line waits for the rest of it.
+    let kept = t.rest.view_of()[from..t.rest.len()].to_vec()
+    t.rest.clear()
+    t.rest.push_bytes(kept)
+    lines
+}
+
+/// Uploads the state while Pulumi runs, so a crash loses little. Returns the hash last uploaded.
+priv fn push_partial(s: Session, w: Workdir, pushed: u64) -> u64
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random }
+{
+    let state = read_text(w.state) ?? return pushed
+    // Pulumi may be halfway through writing it.
+    if (try std.json.Value.parse(state)) is .Err(_) { return pushed }
+    let h = std.hash.Xxh64.new(0)
+    h.update(state)
+    let now = h.finish()
+    if now == pushed { return pushed }
+    // A failed upload is retried by the next one, and the final upload does report failure.
+    s.home.write("app", s.project.name, s.project.stage, state) ?? return pushed
+    now
+}
+
+/// Records problems and changes from one event. Returns whether the state changed.
+pub fn collect(event: std.json.Value, mut out: Outcome) -> bool {
+    if event.get_view("summaryEvent") is .Some(_) {
+        out.finished = true
+        return true
+    }
+    if event.get_view("cancelEvent") is .Some(_) { return true }
+    if event.get_view("resOutputsEvent") is .Some(done) {
+        let meta = at(done.to_owned(), "metadata")
+        if text_at(meta, "op") != "same" { out.changes.push(meta) }
+        return true
+    }
+    if event.get_view("diagnosticEvent") is .Some(diag) {
+        let d = diag.to_owned()
+        if text_at(d, "severity") != "error" { return false }
+        let message = strip_ansi(text_at(d, "message")).trim()
+        if is_echo(message) { return false }
+        let urn = text_at(d, "urn")
+        if !urn.is_empty() && out.problems.any({ have => have.urn == urn }) { return false }
+        out.problems.push(Problem { urn, message })
+    }
+    false
+}
+
+priv fn finish_output(ui: Ui, outcome: Outcome, after: Completed) needs { std.sys.Stdio } {
+    say("")
+    if !outcome.problems.is_empty() {
+        say("${paint(ui.color, .Bad, "✕")}${paint(ui.color, .Bold, "  Failed")}\n")
+        for problem in outcome.problems {
+            if !problem.urn.is_empty() { say(paint(ui.color, .Bad, ui.describe(problem.urn))) }
+            for line in error_lines(problem.message) { say(line) }
+            say("")
+        }
+        return
+    }
+    if !outcome.finished {
+        say("${paint(ui.color, .Bad, "✕")}${paint(ui.color, .Bold, "  Interrupted")}\n")
+        return
+    }
+    let label = if !ui.touched { if ui.command == "remove" { "No resources to remove" } else { "No changes" } } else {
+        match ui.command {
+            "remove" => "Removed"
+            "refresh" => "Refreshed"
+            "diff" => "Generated"
+            _ => "Complete"
+        }
+    }
+    say("${paint(ui.color, .Good, "✓")}${paint(ui.color, .Bold, "  $label")}")
+    for urn in keys_of(after.hints) { say("   ${paint(ui.color, .Dim, "${urn_name(urn)}:")} ${text_at(after.hints, urn)}") }
+    if !keys_of(after.hints).is_empty() && !keys_of(after.outputs).is_empty() { say("   ---") }
+    for key in keys_of(after.outputs) {
+        let value = at(after.outputs, key)
+        let text = value.as_str() ?? value.encode()
+        say("   ${paint(ui.color, .Dim, "$key:")} $text")
+    }
+    say("")
+}
+
+/// The property changes `diff` found.
+pub fn diff_text(ui: Ui, changes: Vec<std.json.Value>) -> str {
+    let out = ""
+    for meta in changes {
+        let icon = match text_at(meta, "op") {
+            "create" | "replace" | "import" => paint(ui.color, .Good, "+")
+            "delete" => paint(ui.color, .Bad, "-")
+            "update" => paint(ui.color, .Warn, "*")
+            _ => continue
+        }
+        out.push("$icon  ${paint(ui.color, .Bold, ui.describe(text_at(meta, "urn")))}\n")
+        let detail = at(meta, "detailedDiff")
+        let paths = keys_of(detail)
+        paths.sort()
+        for path in paths {
+            let kind = text_at(at(detail, path), "diffKind")
+            let mark = if kind.starts_with("add") { "+" } else if kind.starts_with("delete") { "-" } else { "*" }
+            out.push("   $mark $path")
+            if path == "__provider" { out.push(" = code changed") } else if value_at(at(at(meta, "new"), "outputs"), path) is .Some(value) {
+                out.push(" = ${value.as_str() ?? pretty(value).trim().replace("\n", "\n     ")}")
+            }
+            out.push("\n")
+        }
+        out.push("\n")
+    }
+    if out.is_empty() { out = "➜  No changes\n" }
+    out
+}
+
+/// The value at a Pulumi property path such as `tags.team` or `rules[0].id`.
+pub fn value_at(root: std.json.Value, path: str) -> Option<std.json.Value> {
+    let here = root.clone()
+    for part in path.replace("[", ".").replace("]", "").replace("\"", "").split(".") {
+        if part.is_empty() { continue }
+        let next = if here.is_array() { here.at_view(std.num.parse_u64(part) ?? return .None) } else { here.get_view(part) }
+        let .Some(found) = next else { return .None }
+        here = found.to_owned()
+    }
+    .Some(here)
+}
+
+// Types for linked resources
+
+/// The TypeScript type of a linked value, as SST writes it.
+pub fn infer_type(v: std.json.Value, indent: str, top: bool) -> str {
+    if v.is_str() { return "string" }
+    if v.is_number() { return "number" }
+    if v.is_bool() { return "boolean" }
+    if !v.is_object() { return "any" }
+    let out = "{\n"
+    let keys = keys_of(v)
+    keys.sort()
+    for key in keys {
+        let value = at(v, key)
+        let shown = if key == "type" && !top && value.is_str() { "\"${text_at(v, key)}\"" } else { infer_type(value, "$indent  ", false) }
+        out.push("$indent  \"$key\": $shown\n")
+    }
+    out.push("$indent}")
+    out
+}
+
+const TYPES_HEADER: str = "/* This file is auto-generated by SST. Do not edit. */\n/* tslint:disable */\n/* eslint-disable */\n/* deno-fmt-ignore-file */\n/* biome-ignore-all lint: auto-generated */\n\n"
+
+pub fn root_types(links: std.json.Value) -> str {
+    "${TYPES_HEADER}declare module \"sst\" {\n  export interface Resource ${infer_type(links, "  ", true)}\n}\n\nimport \"sst\"\nexport {}"
+}
+
+/// Writes `sst-env.d.ts` beside every package.json of the app.
+priv fn write_types(p: Project, links: std.json.Value) needs { std.sys.Fs } fails { Fail } {
+    let ignored = text_items(at(at(p.app, "types"), "ignore"))
+    let pending: Vec<str> = [p.root.clone()]
+    while (try pending.pop()).ok() is .Some(dir) {
+        for entry in std.sys.Fs.list(dir) ?? continue {
+            let path = "$dir/${entry.name}"
+            if entry.kind is .Dir {
+                if entry.name == "node_modules" || entry.name.starts_with(".") || exists("$path/.git") { continue }
+                if ignored.any({ i => std.path.normalize(std.path.join(p.root, i)) == path }) { continue }
+                pending.push(path)
+            } else if entry.name == "package.json" {
+                let text = if dir == p.root { root_types(links) } else {
+                    "$TYPES_HEADER/// <reference path=\"${std.path.relative(dir, "${p.root}/sst-env.d.ts")}\" />\n\nimport \"sst\"\nexport {}"
+                }
+                let file = "$dir/sst-env.d.ts"
+                if !exists(file) || (read_text(file) ?? "") != text { write_text(file, text)? }
+            }
+        }
+    }
+}

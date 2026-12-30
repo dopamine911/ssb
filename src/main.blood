@@ -1,0 +1,229 @@
+/// `ssb`: deploys SST apps without the Go CLI.
+namespace ssb
+
+/// Flags shared by every command.
+@derive(cli.Command)
+pub struct Common {
+    @cli.Command(help: "Stage to use; your personal stage by default", default: "")
+    stage: str,
+    @cli.Command(help: "Path to sst.config.ts; found from the current directory by default", default: "")
+    config: str,
+}
+
+@derive(cli.Command)
+pub enum Command {
+    @cli.Command(help: "Deploy your application")
+    Deploy {
+        @cli.Command(help: "Only deploy these components, comma separated", default: "")
+        target: str,
+        @cli.Command(help: "Leave out these components, comma separated", default: "")
+        exclude: str,
+        @cli.Command(help: "Deploy resources like `sst dev` would")
+        dev: bool,
+    },
+    @cli.Command(help: "See what changes a deploy would make")
+    Diff {
+        @cli.Command(help: "Only compare these components, comma separated", default: "")
+        target: str,
+        @cli.Command(help: "Leave out these components, comma separated", default: "")
+        exclude: str,
+        @cli.Command(help: "Compare to the dev version of this stage")
+        dev: bool,
+    },
+    @cli.Command(help: "Remove your application")
+    Remove {
+        @cli.Command(help: "Only remove these components, comma separated", default: "")
+        target: str,
+    },
+    @cli.Command(help: "Update the local state to match the cloud")
+    Refresh {
+        @cli.Command(help: "Only refresh these components, comma separated", default: "")
+        target: str,
+        @cli.Command(help: "Leave out these components, comma separated", default: "")
+        exclude: str,
+    },
+    @cli.Command(help: "Set a secret, reading its value from stdin when it is left out")
+    SecretSet {
+        @cli.Command(positional: true, help: "Name of the secret")
+        name: str,
+        @cli.Command(positional: true, help: "Value of the secret")
+        value: Option<str>,
+        @cli.Command(help: "Set the fallback value every stage uses")
+        fallback: bool,
+    },
+    @cli.Command(help: "Remove a secret")
+    SecretRemove {
+        @cli.Command(positional: true, help: "Name of the secret")
+        name: str,
+        @cli.Command(help: "Remove the fallback value")
+        fallback: bool,
+    },
+    @cli.Command(help: "List all secrets")
+    SecretList {
+        @cli.Command(help: "List only the fallback values")
+        fallback: bool,
+    },
+    @cli.Command(help: "Clear the lock left by an interrupted update")
+    Unlock,
+    @cli.Command(help: "Print the version")
+    Version,
+}
+
+@derive(cli.Command)
+@cli.Command(name: "ssb", about: "Deploys SST apps, written in Blood")
+pub struct Cli {
+    common: Common,
+    command: Command,
+}
+
+/// `sst secret set` is two words; the parser sees one command per leaf.
+pub fn join_secret(args: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == "--" {
+            while i < args.len() {
+                out.push(args[i].clone())
+                i += 1
+            }
+            break
+        }
+        if args[i] == "secret" && !out.any({ a => a.starts_with("secret-") }) && i + 1 < args.len() {
+            out.push("secret-${args[i + 1]}")
+            i += 2
+        } else {
+            out.push(args[i].clone())
+            i += 1
+        }
+    }
+    out
+}
+
+pub fn comma_list(text: str) -> Vec<str> { if text.is_empty() { [] } else { text.split(",") } }
+
+pub fn valid_secret_name(name: str) -> bool {
+    if name.is_empty() || name.byte(0) < 'A' || name.byte(0) > 'Z' { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b == '-' || !(is_name_byte(b) || b == '_') { return false }
+    }
+    true
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let parsed = try { cli.parse<Cli>(join_secret(std.os.args()))? } catch { u => return cli.report(u) }
+        let color = std.sys.Stdio.is_tty(1) && std.sys.Env.var_non_empty("NO_COLOR") is .None
+        try {
+            execute(parsed, color)?
+            0
+        } catch {
+            Fail { message } => {
+                if !message.is_empty() { std.sys.Stdio.eprintln("${paint(color, .Bad, "✕")}  $message") }
+                1
+            }
+        }
+    }
+}
+
+priv fn success(color: bool, message: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("${paint(color, .Good, "✓")}  $message") }
+
+priv fn execute(parsed: Cli, color: bool)
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks }
+    fails { Fail }
+{
+    if parsed.command is .Version {
+        say("ssb 0.1.0 (SST $SST_VERSION, Pulumi $PULUMI_VERSION)")
+        return
+    }
+    // Checked before the app loads, which takes seconds.
+    if parsed.command is .SecretSet { name, .. } {
+        if !valid_secret_name(name) { fail Fail { message: "Secret names must start with a capital letter and contain only letters, numbers and underscores" } }
+    }
+    let env: Vec<str> = []
+    for pair in std.sys.Env.vars() { env.push("${pair.0}=${pair.1}") }
+    let cwd = std.sys.Fs.resolve(".") catch { e => fail io_fail("could not find the current directory", e) }
+    let s = open_session(env, cwd, parsed.common.config, parsed.common.stage)?
+    let app = s.project.name.clone()
+    let stage = s.project.stage.clone()
+    match parsed.command {
+        .Deploy { target, exclude, dev } => {
+            let input = RunInput { command: "deploy", target: comma_list(target), exclude: comma_list(exclude), dev }
+            let _ = run_command_ui(s, input, color)?
+        }
+        .Diff { target, exclude, dev } => {
+            let input = RunInput { command: "diff", target: comma_list(target), exclude: comma_list(exclude), dev }
+            say(run_command_ui(s, input, color)?.trim())
+        }
+        .Remove { target } => {
+            let input = RunInput { command: "remove", target: comma_list(target), exclude: [], dev: false }
+            let _ = run_command_ui(s, input, color)?
+        }
+        .Refresh { target, exclude } => {
+            let input = RunInput { command: "refresh", target: comma_list(target), exclude: comma_list(exclude), dev: false }
+            let _ = run_command_ui(s, input, color)?
+        }
+        .SecretSet { name, value, fallback } => {
+            let text = match value {
+                .Some(v) => v.clone()
+                .None => read_secret()?
+            }
+            let where = if fallback { FALLBACK } else { stage }
+            let secrets = with_key(s.home.secrets(app, where)?, name, str_value(text))
+            s.home.put_secrets(app, where, secrets, env_get(s.project.env, "SST_PASSPHRASE"))?
+            let target = if fallback { "Set fallback value for \"$name\"." } else { "Set \"$name\" for stage \"$stage\"." }
+            success(color, "$target Run \"ssb deploy\" to update.")
+        }
+        .SecretRemove { name, fallback } => {
+            let where = if fallback { FALLBACK } else { stage }
+            let secrets = s.home.secrets(app, where)?
+            if secrets.get_view(name) is .None { fail Fail { message: "Secret \"$name\" does not exist" } }
+            s.home.put_secrets(app, where, without_key(secrets, name), "")?
+            let target = if fallback { "Removed fallback value for \"$name\"." } else { "Removed \"$name\" for stage \"$stage\"." }
+            success(color, "$target Run \"ssb deploy\" to update.")
+        }
+        .SecretList { fallback } => {
+            let shared = s.home.secrets(app, FALLBACK)?
+            let own: std.json.Value = if fallback { .Null } else { s.home.secrets(app, stage)? }
+            if keys_of(shared).is_empty() && keys_of(own).is_empty() { fail Fail { message: "No secrets found" } }
+            if !keys_of(shared).is_empty() {
+                say(paint(color, .Dim, "# fallback"))
+                for key in keys_of(shared) { say("$key=${text_at(shared, key)}") }
+            }
+            if !keys_of(own).is_empty() {
+                if !keys_of(shared).is_empty() { say("") }
+                say(paint(color, .Dim, "# $app/$stage"))
+                for key in keys_of(own) { say("$key=${text_at(own, key)}") }
+            }
+        }
+        .Unlock => {
+            if s.home.force_unlock(app, stage)? { success(color, "Unlocked the app state for: $app / $stage") } else { success(color, "$app / $stage is not locked") }
+        }
+        .Version => {}
+    }
+}
+
+/// Runs a stack command and returns the property changes it found, for `diff`.
+priv fn run_command_ui(s: Session, input: RunInput, color: bool) -> str
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks }
+    fails { Fail }
+{
+    let ui = Ui { color, command: input.command.clone() }
+    let report = run_stack(s, input, mut ui)?
+    diff_text(ui, report.changes)
+}
+
+/// A secret from stdin: one line from a terminal, everything from a pipe.
+priv fn read_secret() -> str needs { std.sys.Stdio } fails { Fail } {
+    let terminal = std.sys.Stdio.is_tty(0)
+    if terminal { std.sys.Stdio.eprintln("Enter value:") }
+    let bytes = std.bytes.Bytes.new()
+    while true {
+        let got = std.sys.Stdio.read_in(mut bytes) catch { e => fail io_fail("could not read the value", e) }
+        if got == 0 { break }
+        if terminal && bytes.view_of()[bytes.len() - 1] == '\n' { break }
+    }
+    let text = bytes.to_str() catch { _ => fail Fail { message: "the value is not UTF-8" } }
+    if terminal && text.ends_with("\n") { text = text[0..text.len() - 1].clone() }
+    text
+}

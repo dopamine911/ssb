@@ -1,0 +1,434 @@
+/// Finding, evaluating and installing an SST app: everything before a command runs.
+namespace ssb
+
+/// One pinned Pulumi provider package.
+pub struct Provider {
+    pub name: str
+    pub package: str
+    pub version: str
+    pub alias: str
+}
+
+pub struct Project {
+    /// The directory holding `sst.config.ts`.
+    pub root: str
+    pub config: str
+    /// `.sst` inside `root`.
+    pub work: str
+    /// Where `scripts/setup.sh` put the platform, esbuild and Pulumi.
+    pub data: str
+    /// SST's user directory, shared with `sst` for local state and Pulumi plugins.
+    pub user: str
+    pub env: Vec<str>
+    /// The object `app()` returned, normalized, as the components see it in `$app`.
+    pub app: std.json.Value
+    pub name: str
+    pub stage: str
+    pub providers: Vec<Provider> = []
+}
+
+/// A loaded project with its state home and provider credentials.
+pub struct Session {
+    pub project: Project
+    pub home: Home
+    pub aws: Option<Aws>
+    /// `SST_AWS_*` and the like, for the components only.
+    pub component_env: Vec<str>
+}
+
+pub fn is_name_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-'
+}
+
+pub fn valid_stage(stage: str) -> bool {
+    for i in 0..stage.len() {
+        if !is_name_byte(stage.byte(i)) { return false }
+    }
+    !stage.is_empty()
+}
+
+pub fn valid_app_name(name: str) -> bool {
+    if !valid_stage(name) { return false }
+    let first = name.byte(0)
+    (first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z')
+}
+
+/// The personal stage for a user name, or `""` for names too risky to assume.
+pub fn personal_stage(user: str) -> str {
+    let lower = std.text.ascii_lower_str(user)
+    let out = ""
+    for i in 0..lower.len() {
+        if is_name_byte(lower.byte(i)) { out.push_byte(lower.byte(i)) }
+    }
+    match out {
+        "root" | "admin" | "prod" | "dev" | "production" => ""
+        _ => out
+    }
+}
+
+pub fn find_config(start: str) -> str needs { std.sys.Fs } fails { Fail } {
+    let dir = start.clone()
+    while true {
+        let candidate = std.path.join(dir, "sst.config.ts")
+        if exists(candidate) { return candidate }
+        let up = parent_of(dir)
+        if up == dir { break }
+        dir = up
+    }
+    fail Fail { message: "Could not find sst.config.ts" }
+}
+
+priv fn pick_stage(work: str, flag: str, env: Vec<str>) -> str needs { std.sys.Fs } fails { Fail } {
+    if !flag.is_empty() { return flag.clone() }
+    let from_env = env_get(env, "SST_STAGE")
+    if !from_env.is_empty() { return from_env }
+    let file = std.path.join(work, "stage")
+    if exists(file) {
+        let saved = read_text(file)?.trim()
+        if !saved.is_empty() { return saved }
+    }
+    let guess = personal_stage(env_get(env, "USER"))
+    if guess.is_empty() {
+        fail Fail { message: "No stage specified. Pass it in with --stage or set the SST_STAGE environment variable. If this is a personal stage it can be set in `.sst/stage`." }
+    }
+    write_text(file, guess)?
+    guess
+}
+
+/// Adds the assignments in a dotenv file. Existing variables win unless `override`.
+priv fn load_dotenv(mut env: Vec<str>, path: str, wins: bool) needs { std.sys.Fs } fails { Fail } {
+    if !exists(path) { return }
+    let text = read_text(path)?
+    let entries = config.dotenv.parse(text, path) catch { e => fail Fail { message: "$e" } }
+    for entry in entries {
+        let prefix = "${entry.key}="
+        if wins || !env.any({ have => have.starts_with(prefix) }) { env_set(mut env, entry.key, entry.value) }
+    }
+}
+
+// Building TypeScript
+
+pub struct Built {
+    pub errors: Vec<str>
+    pub files: Vec<str>
+    pub externals: Vec<str>
+}
+
+priv fn text_items(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in items_of(v) { out.push(item.as_str() ?? "") }
+    out
+}
+
+/// Runs `js/build.mjs` with `spec`, from `cwd`.
+pub fn build_js(data: str, work: str, cwd: str, env: Vec<str>, spec: std.json.Value) -> Built
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Fail }
+{
+    let file = std.path.join(work, "build-${descending_id()?}.json")
+    // The spec can hold linked values, so it is private and short-lived.
+    write_private(file, spec.encode())?
+    defer { std.sys.Fs.remove_tree(file) ?? () }
+    let text = run_ok("esbuild", "node", ["--no-warnings", "$data/tools/build.mjs", file.clone()], cwd, env)?
+    let answer = parse_json(text, "the esbuild helper's answer")?
+    Built { errors: text_items(at(answer, "errors")), files: text_items(at(answer, "files")), externals: text_items(at(answer, "externals")) }
+}
+
+pub fn remove_files(files: Vec<str>) needs { std.sys.Fs } {
+    for f in files { std.sys.Fs.remove_tree(f) ?? () }
+}
+
+/// Bundles and runs the config's `app()` for `stage`, returning what it returned.
+priv fn evaluate_app(p: Project) -> std.json.Value
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Fail }
+{
+    make_dirs("${p.work}/platform")?
+    let input = std.json.object()
+    input.push("stage", str_value(p.stage))
+    let define = std.json.object()
+    define.push("$$input", str_value(input.finish().encode()))
+    let spec = std.json.object()
+    spec.push("kind", str_value("program"))
+    spec.push("root", str_value(p.root))
+    spec.push("outfile", str_value("${p.work}/platform/sst.config.${descending_id()?}.mjs"))
+    spec.push("banner", str_value("function $$config(input) { return input }"))
+    spec.push("globals", str_value(""))
+    spec.push("define", define.finish())
+    spec.push("code", str_value("""
+import mod from ${std.json.encode(p.config)};
+if (mod.stacks || mod.config) {
+  console.log("~v2")
+  process.exit(0)
+}
+console.log("~j" + JSON.stringify(await mod.app({ stage: $$input.stage || undefined })))
+"""))
+    let built = build_js(p.data, p.work, p.root, p.env, spec.finish())?
+    if !built.errors.is_empty() {
+        fail Fail { message: "Failed to build sst.config.ts\n   - ${std.text.join(built.errors, "\n   - ")}" }
+    }
+    defer remove_files(built.files)
+    let output = ""
+    for f in built.files {
+        if f.ends_with(".mjs") { output = run_ok("Evaluating sst.config.ts", "node", ["--no-warnings", f.clone()], p.root, p.env)? }
+    }
+    for line in output.lines() {
+        if line == "~v2" { fail Fail { message: "You are using sst v3 and this looks like an sst v2 config" } }
+        if line.starts_with("~j") { return parse_json(line[2..line.len()], "the result of app()")? }
+    }
+    fail Fail { message: "app() in sst.config.ts returned nothing" }
+}
+
+/// Checks and fills in the result of `app()`.
+pub fn normalize_app(raw: std.json.Value, stage: str) -> std.json.Value fails { Fail } {
+    let name = text_at(raw, "name")
+    if name.is_empty() { fail Fail { message: "Project name is required" } }
+    if !valid_app_name(name) {
+        fail Fail { message: "The app name is invalid. It must start with a letter and can only contain alphanumeric characters and hyphens." }
+    }
+    let home = text_at(raw, "home")
+    if home.is_empty() { fail Fail { message: "You must specify a \"home\" provider in the project configuration file." } }
+    if home != "aws" && home != "local" {
+        fail Fail { message: "ssb supports home: \"aws\" and home: \"local\", not \"$home\"." }
+    }
+    if !text_at(raw, "removalPolicy").is_empty() { fail Fail { message: "The \"removalPolicy\" has been renamed to \"removal\"" } }
+    let removal = text_at(raw, "removal")
+    if removal.is_empty() { removal = "retain" }
+    if removal != "remove" && removal != "retain" && removal != "retain-all" {
+        fail Fail { message: "Removal must be one of: remove, retain, retain-all" }
+    }
+    let providers = std.json.object()
+    let given = at(raw, "providers")
+    for key in keys_of(given) {
+        let args = at(given, key)
+        if args.is_bool() {
+            fail Fail { message: "Setting providers.$key to true is deprecated. Specify the version explicitly instead." }
+        }
+        if args.as_str() is .Some(version) {
+            providers.push(key, with_key(.Null, "version", str_value(version)))
+        } else {
+            if key != "aws" && key != "cloudflare" && text_at(args, "version").is_empty() {
+                fail Fail { message: "Provider $key is missing a version. Specify the version explicitly instead." }
+            }
+            providers.push(key, args)
+        }
+    }
+    if home == "aws" && given.get_view("aws") is .None { providers.push("aws", std.json.object().finish()) }
+
+    let wanted = text_at(raw, "version")
+    if !wanted.is_empty() {
+        let req = semver.VersionReq.parse(wanted) catch { _ => fail Fail { message: "The version range defined in the config is invalid" } }
+        let have = semver.Version.parse(SST_VERSION) catch { _ => fail Fail { message: "bad built-in SST version" } }
+        // A bare version means exactly that version in SST, but `^` in this parser.
+        let ok = match (try exact_version(wanted)) {
+            .Ok(v) => v == have
+            .Err(_) => req.matches(have)
+        }
+        if !ok { fail Fail { message: "You are using v$SST_VERSION which does not match v$wanted in your \"sst.config.ts\"." } }
+    }
+
+    let app = with_key(with_key(raw, "stage", str_value(stage)), "removal", str_value(removal))
+    app = with_key(app, "protect", .Bool(bool_at(raw, "protect")))
+    with_key(app, "providers", providers.finish())
+}
+
+priv fn exact_version(text: str) -> semver.Version fails { semver.Error } { semver.Version.parse(text)? }
+
+// Providers
+
+priv fn load_lock(work: str) -> Vec<Provider> needs { std.sys.Fs } fails { Fail } {
+    let path = "$work/provider-lock.json"
+    let out: Vec<Provider> = []
+    if !exists(path) { return out }
+    for entry in items_of(parse_json(read_text(path)?, path)?) {
+        out.push(Provider { name: text_at(entry, "name"), package: text_at(entry, "package"), version: text_at(entry, "version"), alias: text_at(entry, "alias") })
+    }
+    out
+}
+
+/// Whether the locked providers no longer match the config.
+pub fn lock_is_stale(locked: Vec<Provider>, providers: std.json.Value) -> bool {
+    if keys_of(providers).len() != locked.len() { return true }
+    for entry in locked {
+        if providers.get_view(entry.name) is .None { return true }
+        let args = at(providers, entry.name)
+        let package = text_at(args, "package")
+        if !package.is_empty() && package != entry.package { return true }
+        let version = text_at(args, "version")
+        if !version.is_empty() && version != entry.version { return true }
+    }
+    false
+}
+
+/// The JavaScript name a provider package is imported under.
+pub fn provider_alias(manifest: std.json.Value) -> str {
+    let pulumi = at(manifest, "pulumi")
+    let alias = text_at(pulumi, "name")
+    if alias.is_empty() || alias == "terraform-provider" {
+        alias = text_at(at(pulumi, "parameterization"), "name")
+        if alias.is_empty() {
+            alias = text_at(manifest, "name")
+            for part in ["@sst-provider", "/", "@", "pulumi"] { alias = alias.replace(part, "") }
+        }
+    }
+    alias.replace("-", "")
+}
+
+/// Looks a provider up on npm under every name SST publishes providers with.
+priv fn find_provider(p: Project, name: str, package: str, version: str) -> Provider needs { std.sys.Process } fails { Fail } {
+    for prefix in ["@sst-provider/", "@pulumi/", "@pulumiverse/", "pulumi-", "@", ""] {
+        if prefix == "@" && !package.contains("/") { continue }
+        let out = run("npm", ["view", "$prefix$package@$version", "name", "version", "pulumi", "--json"], p.root, p.env)?
+        let text = out_text(out)
+        if !succeeded(out) {
+            if text.contains("E404") || err_text(out).contains("E404") { continue }
+            fail Fail { message: "Could not look up provider $name on npm\n${err_text(out).trim()}" }
+        }
+        if text.trim().is_empty() { continue }
+        let manifest = parse_json(text, "npm view")?
+        // A range answers with every match, oldest first.
+        let all = items_of(manifest)
+        if !all.is_empty() { manifest = all[all.len() - 1].clone() }
+        if manifest.get_view("pulumi") is .None { continue }
+        return Provider { name: name.clone(), package: text_at(manifest, "name"), version: text_at(manifest, "version"), alias: provider_alias(manifest) }
+    }
+    fail Fail { message: "provider $name not found" }
+}
+
+priv fn older(a: str, b: str) -> bool {
+    let x = semver.Version.parse(a) ?? return false
+    let y = semver.Version.parse(b) ?? return false
+    semver.Version.cmp_precedence(x, y) is .Less
+}
+
+priv fn resolve_providers(p: Project) -> Vec<Provider> needs { std.sys.Process, std.sys.Fs } fails { Fail } {
+    let shipped = at(parse_json(read_text("${p.data}/platform/package.json")?, "the platform package.json")?, "dependencies")
+    let providers = at(p.app, "providers")
+    let out: Vec<Provider> = []
+    for name in keys_of(providers) {
+        let args = at(providers, name)
+        let package = text_at(args, "package")
+        if package.is_empty() { package = name.clone() }
+        let version = text_at(args, "version")
+        let floating = version.is_empty() || version == "latest"
+        let found = find_provider(p, name, package, if floating { "latest" } else { version })?
+        let needed = text_at(shipped, found.package)
+        if !needed.is_empty() {
+            if floating { found.version = needed.clone() }
+            if older(found.version, needed) {
+                fail Fail { message: "You specified version ${found.version} of the \"$name\" provider. SST needs $needed or higher." }
+            }
+        }
+        out.push(found)
+    }
+    out
+}
+
+/// `config.d.ts`, which gives `sst.config.ts` its types in an editor.
+pub fn config_types(providers: Vec<Provider>) -> str {
+    let out = "import \"./src/global.d.ts\"\nimport \"../types.generated\"\nimport { AppInput, App, Config } from \"./src/config\"\n"
+    for p in providers { out.push("import * as _${p.alias} from \"${p.package}\";\n") }
+    out.push("\n\ndeclare global {\n")
+    for p in providers { out.push("  // @ts-expect-error\n  export import ${p.alias} = _${p.alias}\n") }
+    out.push("  interface Providers {\n    providers?: {\n")
+    for p in providers {
+        let version = if p.name == "aws" || p.name == "cloudflare" { "version?: string" } else { "version: string" }
+        out.push("      \"${p.name}\"?:  (_${p.alias}.ProviderArgs & { package?: string, $version }) | string;\n")
+    }
+    out.push("    }\n  }\n  export const $$config: (\n    input: Omit<Config, \"app\"> & {\n")
+    out.push("      app(input: AppInput): Promise<Omit<App, \"providers\"> & Providers> | (Omit<App, \"providers\"> & Providers);\n")
+    out.push("    },\n  ) => Config;\n}\n")
+    out
+}
+
+priv fn install_providers(mut p: Project) needs { std.sys.Process, std.sys.Fs } fails { Fail } {
+    p.providers = resolve_providers(p)?
+    let platform = "${p.work}/platform"
+    let manifest = parse_json(read_text("$platform/package.json")?, "the platform package.json")?
+    let deps = at(manifest, "dependencies")
+    for entry in p.providers { deps = with_key(deps, entry.package, str_value(entry.version)) }
+    deps = with_key(deps, "@pulumi/pulumi", str_value(PULUMI_VERSION.replace("v", "")))
+    write_text("$platform/package.json", pretty(with_key(manifest, "dependencies", deps)))?
+
+    let bun = "${p.user}/bin/bun"
+    let manager = if env_true(p.env, "SST_NO_BUN") || env_true(p.env, "NO_BUN") { "npm" } else if exists(bun) { bun } else { "bun" }
+    let _ = run_ok("Installing providers", manager, ["install"], platform, p.env)?
+
+    write_text("$platform/config.d.ts", config_types(p.providers))?
+    let entries: Vec<str> = []
+    for entry in p.providers {
+        let one = std.json.object()
+        one.push("name", str_value(entry.name))
+        one.push("package", str_value(entry.package))
+        one.push("version", str_value(entry.version))
+        one.push("alias", str_value(entry.alias))
+        entries.push(one.finish().encode())
+    }
+    // Written last: its presence means the install finished.
+    write_text("${p.work}/provider-lock.json", pretty(parse_json("[${std.text.join(entries, ",")}]", "the provider lock")?))?
+}
+
+pub fn pretty(v: std.json.Value) -> str { std.json.format_pretty(v.encode()) ?? v.encode() }
+
+/// Loads the app for a command: config, components, providers, credentials and state home.
+pub fn open_session(env: Vec<str>, cwd: str, config_flag: str, stage_flag: str) -> Session
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Fail }
+{
+    let path = if config_flag.is_empty() { find_config(cwd)? } else { std.path.normalize(std.path.join(cwd, config_flag)) }
+    if !exists(path) { fail Fail { message: "Could not find $path" } }
+    let root = parent_of(path)
+    let work = "$root/.sst"
+    make_dirs("$work/log")?
+    let stage = pick_stage(work, stage_flag, env)?
+    if !valid_stage(stage) {
+        fail Fail { message: "The stage name is invalid. It can only contain alphanumeric characters and hyphens." }
+    }
+    let own = env.clone()
+    load_dotenv(mut own, "$root/.env.$stage", true)?
+
+    let user_home = env_get(env, "HOME")
+    let data_home = env_get(env, "XDG_DATA_HOME")
+    if data_home.is_empty() { data_home = "$user_home/.local/share" }
+    let data = env_get(env, "SSB_DATA")
+    if data.is_empty() { data = "$data_home/ssb" }
+    data = "$data/$SST_VERSION"
+    let config_home = env_get(env, "XDG_CONFIG_HOME")
+    if config_home.is_empty() { config_home = "$user_home/.config" }
+    if !exists("$data/platform/package.json") || !exists("$data/tools/build.mjs") || !exists("$data/pulumi/pulumi") {
+        fail Fail { message: "ssb is not set up yet. Run scripts/setup.sh from the ssb repository." }
+    }
+
+    let p = Project { root, config: path, work, data, user: "$config_home/sst", env: own, app: .Null, name: "", stage: stage.clone() }
+    p.app = normalize_app(evaluate_app(p)?, stage)?
+    p.name = text_at(p.app, "name")
+    load_dotenv(mut p.env, "${p.root}/.env", false)?
+
+    let platform = "${p.work}/platform"
+    let current = exists("$platform/version") && (read_text("$platform/version")? == SST_VERSION)
+    if !current {
+        std.sys.Stdio.eprintln("Upgrading project...")
+        remove_tree(platform)?
+        let _ = run_ok("Copying the SST platform", "cp", ["-R", "${p.data}/platform", platform.clone()], "", p.env)?
+        write_text("$platform/version", SST_VERSION)?
+    }
+    p.providers = load_lock(p.work)?
+    if !current || !exists("$platform/node_modules") || lock_is_stale(p.providers, at(p.app, "providers")) {
+        std.sys.Stdio.eprintln("Installing providers...")
+        install_providers(mut p)?
+    }
+
+    let aws: Option<Aws> = .None
+    let component_env: Vec<str> = []
+    let providers = at(p.app, "providers")
+    if providers.get_view("aws") is .Some(args) {
+        let (client, shown) = aws_open(p.env, args.to_owned(), p.name, p.stage, "${p.work}/tmp")?
+        p.app = with_key(p.app, "providers", with_key(providers, "aws", shown))
+        component_env = client.component_env()?
+        aws = .Some(client)
+    }
+    let home: Home = if text_at(p.app, "home") == "local" { .Local(p.user.clone()) } else {
+        match aws {
+            .Some(client) => .Remote(client.clone())
+            .None => fail Fail { message: "home: \"aws\" needs the aws provider" }
+        }
+    }
+    Session { project: p, home, aws, component_env }
+}

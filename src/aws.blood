@@ -1,0 +1,184 @@
+/// AWS access through the `aws` CLI, so credentials and TLS never pass through Blood's unaudited crypto.
+namespace ssb
+
+/// An AWS error code (`NoSuchKey`), or `""` when the CLI failed before AWS answered.
+@derive(Eq, Show)
+pub struct AwsError { pub code: str, pub message: str }
+
+pub struct Aws {
+    pub env: Vec<str>
+    pub aws_region: str
+    /// Private directory for request payloads, so secrets stay out of argv.
+    pub scratch: str
+    /// The `/sst/bootstrap` parameter for `region`.
+    pub boot: std.json.Value = .Null
+}
+
+const BOOTSTRAP: str = "/sst/bootstrap"
+
+/// Bootstrap steps SST 4.9.3 knows. An older record is migrated by SST itself.
+const BOOTSTRAP_VERSION: u64 = 5
+
+pub fn AwsError.to_fail(e: AwsError) -> Fail { Fail { message: "aws: ${e.message}" } }
+
+/// The code in `An error occurred (Code) when calling ...`.
+pub fn aws_code(stderr: str) -> str {
+    let marker = "An error occurred ("
+    let start = (stderr.find(marker) ?? return "") + marker.len()
+    let end = stderr.find_from(")", start) ?? return ""
+    stderr[start..end].clone()
+}
+
+pub fn Aws.call_in(a: Aws, aws_region: str, args: Vec<str>) -> std.json.Value needs { std.sys.Process } fails { AwsError } {
+    let full = args.clone()
+    for extra in ["--region", aws_region.clone(), "--output", "json", "--no-cli-pager"] { full.push(extra.clone()) }
+    let out = run("aws", full, "", a.env) catch { Fail { message } => fail AwsError { code: "", message } }
+    if !succeeded(out) {
+        let said = err_text(out).trim()
+        let code = aws_code(said)
+        fail AwsError { code, message: said }
+    }
+    let text = out_text(out)
+    if text.trim().is_empty() { return .Null }
+    std.json.Value.parse(text) catch { std.json.Bad { .. } => fail AwsError { code: "", message: "the aws CLI did not answer with JSON" } }
+}
+
+pub fn Aws.call(a: Aws, args: Vec<str>) -> std.json.Value needs { std.sys.Process } fails { AwsError } { a.call_in(a.aws_region, args)? }
+
+/// Calls with `payload` in a private file, passed as `flag` followed by `prefix` and its path.
+pub fn Aws.call_with(a: Aws, args: Vec<str>, flag: str, prefix: str, payload: [u8]) -> std.json.Value
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { AwsError }
+{
+    let path = try {
+        make_dirs(a.scratch)?
+        let p = std.path.join(a.scratch, descending_id()?)
+        write_private(p, payload)?
+        p
+    } catch { Fail { message } => fail AwsError { code: "", message } }
+    defer { std.sys.Fs.remove_tree(path) ?? () }
+    let full = args.clone()
+    full.push(flag.clone())
+    full.push("$prefix$path")
+    a.call(full)?
+}
+
+/// Resolves profile, region and credentials the way SST does. `args` is `providers.aws`.
+/// Returns the client, and `args` as Pulumi should see them.
+pub fn aws_open(env: Vec<str>, args: std.json.Value, app: str, stage: str, scratch: str) -> (Aws, std.json.Value)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Fail }
+{
+    if items_of(at(args, "assumeRoles")).len() > 0 {
+        fail Fail { message: "providers.aws.assumeRoles is not supported by ssb yet. Use a profile that assumes the role." }
+    }
+    let own = env.clone()
+    let profile = text_at(args, "profile")
+    if !profile.is_empty() && env_get(env, "AWS_PROFILE").is_empty() && env_get(env, "SST_AWS_NO_PROFILE").is_empty() {
+        env_set(mut own, "AWS_PROFILE", profile)
+    }
+    if env_get(env, "AWS_MAX_ATTEMPTS").is_empty() { env_set(mut own, "AWS_MAX_ATTEMPTS", "10") }
+
+    let aws_region = text_at(args, "region")
+    if aws_region.is_empty() { aws_region = env_get(env, "AWS_REGION") }
+    if aws_region.is_empty() { aws_region = out_text(run("aws", ["configure", "get", "region"], "", own)?).trim() }
+    if aws_region.is_empty() { aws_region = "us-east-1" }
+
+    let a = Aws { env: own, aws_region: aws_region.clone(), scratch: scratch.clone() }
+    a.boot = a.bootstrap(aws_region)?
+
+    let tags = at(at(args, "defaultTags"), "tags")
+    tags = with_key(with_key(tags, "sst:app", str_value(app)), "sst:stage", str_value(stage))
+    let shown = without_key(args, "profile")
+    shown = with_key(shown, "defaultTags", with_key(at(args, "defaultTags"), "tags", tags))
+    shown = with_key(shown, "region", str_value(aws_region))
+    (a, shown)
+}
+
+/// `SST_AWS_*` variables for the components, read fresh from the CLI's credential chain.
+pub fn Aws.component_env(a: Aws) -> Vec<str> needs { std.sys.Process } fails { Fail } {
+    let text = run_ok("reading AWS credentials", "aws", ["configure", "export-credentials", "--format", "process"], "", a.env)?
+    let creds = parse_json(text, "aws configure export-credentials")?
+    let out: Vec<str> = [
+        "SST_AWS_ACCESS_KEY_ID=${text_at(creds, "AccessKeyId")}",
+        "SST_AWS_SECRET_ACCESS_KEY=${text_at(creds, "SecretAccessKey")}",
+        "SST_AWS_SESSION_TOKEN=${text_at(creds, "SessionToken")}",
+        "SST_AWS_REGION=${a.aws_region}",
+    ]
+    let profile = env_get(a.env, "AWS_PROFILE")
+    if !profile.is_empty() { out.push("AWS_PROFILE=$profile") }
+    out
+}
+
+/// The bootstrap record for `region`, creating SST's shared buckets and repository on first use.
+pub fn Aws.bootstrap(a: Aws, aws_region: str) -> std.json.Value
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Fail }
+{
+    let found = try a.call_in(aws_region, ["ssm", "get-parameter", "--name", BOOTSTRAP])
+    let answer = match found {
+        .Ok(v) => v
+        .Err(e) => {
+            if e.code != "ParameterNotFound" { fail e.to_fail() }
+            return a.create_bootstrap(aws_region)?
+        }
+    }
+    let boot = parse_json(text_at(at(answer, "Parameter"), "Value"), BOOTSTRAP)?
+    let version = at(boot, "version").as_u64() ?? 0
+    if version < BOOTSTRAP_VERSION {
+        fail Fail { message: "The SST bootstrap in $aws_region is version $version. Run any command with sst $SST_VERSION once to upgrade it." }
+    }
+    boot
+}
+
+priv fn Aws.create_bootstrap(a: Aws, aws_region: str) -> std.json.Value
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Fail }
+{
+    let legacy = (try a.call_in(aws_region, ["ssm", "get-parameter", "--name", "/sst/bootstrap/asset"])).is_ok()
+    if legacy {
+        fail Fail { message: "This account has a bootstrap from an early SST version. Run any command with sst $SST_VERSION once to upgrade it." }
+    }
+    let suffix = ""
+    let letters = "abcdefhkmnorstuvwxz"
+    for b in random_bytes(12)? { suffix.push_byte(letters.byte(b.to_u64() % letters.len())) }
+    let here = Aws { env: a.env.clone(), aws_region: aws_region.clone(), scratch: a.scratch.clone() }
+    here.fill_bootstrap("sst-state-$suffix", "sst-asset-$suffix") catch { e => fail e.to_fail() }
+}
+
+priv fn Aws.fill_bootstrap(a: Aws, state: str, asset: str) -> std.json.Value
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { AwsError }
+{
+    let aws_region = a.aws_region.clone()
+    for bucket in [asset.clone(), state.clone()] {
+        let args: Vec<str> = ["s3api", "create-bucket", "--bucket", bucket.clone()]
+        if aws_region != "us-east-1" {
+            args.push("--create-bucket-configuration")
+            args.push("LocationConstraint=$aws_region")
+        }
+        let _ = a.call(args)?
+    }
+    let _ = a.call(["s3api", "put-bucket-versioning", "--bucket", state.clone(), "--versioning-configuration", "Status=Enabled"])?
+    let partition = if aws_region.starts_with("cn-") { "aws-cn" } else if aws_region.starts_with("us-gov-") { "aws-us-gov" } else { "aws" }
+    for bucket in [asset.clone(), state.clone()] {
+        let arn = "arn:$partition:s3:::$bucket"
+        let policy = "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Sid\":\"EnforceSSLRequests\",\"Effect\":\"Deny\",\"Principal\":\"*\",\"Action\":\"s3:*\",\"Resource\":[\"$arn\",\"$arn/*\"],\"Condition\":{\"Bool\":{\"aws:SecureTransport\":\"false\"}}}]}"
+        let _ = a.call_with(["s3api", "put-bucket-policy", "--bucket", bucket.clone()], "--policy", "file://", policy)?
+    }
+    let made = try a.call(["ecr", "create-repository", "--repository-name", "sst-asset"])
+    let repo = match made {
+        .Ok(v) => at(v, "repository")
+        .Err(e) => {
+            if e.code != "RepositoryAlreadyExistsException" { fail e }
+            let all = items_of(at(a.call(["ecr", "describe-repositories", "--repository-names", "sst-asset"])?, "repositories"))
+            all.get(0) ?? .Null
+        }
+    }
+    let boot = std.json.object()
+    boot.push("version", std.json.Value.from_u64(BOOTSTRAP_VERSION))
+    boot.push("asset", str_value(asset))
+    boot.push("assetEcrRegistryId", str_value(text_at(repo, "registryId")))
+    boot.push("assetEcrUrl", str_value(text_at(repo, "repositoryUri")))
+    boot.push("state", str_value(state))
+    boot.push("appsyncHttp", str_value(""))
+    boot.push("appsyncRealtime", str_value(""))
+    let record = boot.finish()
+    let _ = a.call(["ssm", "put-parameter", "--name", BOOTSTRAP, "--type", "String", "--overwrite", "--value", record.encode()])?
+    record
+}

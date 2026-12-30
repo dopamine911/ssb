@@ -1,0 +1,258 @@
+/// The JSON-RPC server SST's components call while Pulumi runs the program.
+/// It can run shell commands, so it listens on loopback only and refuses anything a web page could send.
+namespace ssb
+
+pub struct RpcContext {
+    pub root: str
+    pub work: str
+    pub data: str
+    pub env: Vec<str>
+    pub aws: Option<Aws>
+    /// How many functions may build at once (`SST_BUILD_CONCURRENCY_FUNCTION`).
+    pub function_builds: u64
+    /// How many site builds may run at once (`SST_BUILD_CONCURRENCY_SITE`).
+    pub commands: u64
+}
+
+const ROUTE: u32 = 1
+const MAX_REQUEST: u64 = 67_108_864
+
+pub layer RpcRoutes: http.Exchange {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add_with_plan(.Post, "/rpc", ROUTE, http.BodyPlan.Worker { max_bytes: .Some(MAX_REQUEST) })?
+    }
+
+    fn check_head(_meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        // A page can't send application/json cross-origin without a preflight, which this never
+        // answers; checking Host as well stops DNS rebinding.
+        let host = req.header("host") ?? ""
+        let kind = req.header("content-type") ?? ""
+        if !host.starts_with("127.0.0.1:") || !kind.starts_with("application/json") {
+            return .Reply(http.Response.status(403))
+        }
+        .Proceed
+    }
+
+    fn handle(_meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        .Reply(http.Response.status(404))
+    }
+}
+
+priv fn function_permits(ctx: RpcContext) -> std.sync.Semaphore { std.sync.Semaphore.new(ctx.function_builds) }
+priv fn command_permits(ctx: RpcContext) -> std.sync.Semaphore { std.sync.Semaphore.new(ctx.commands) }
+priv fn no_regions() -> std.sync.Mutex<Map<str, str>> { std.sync.Mutex.new(Map.new<str, str>()) }
+
+pub layer RpcWorker(ctx: RpcContext): http.WorkerHandler
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    let functions: std.sync.Semaphore = function_permits(ctx)
+    let commands: std.sync.Semaphore = command_permits(ctx)
+    let regions: std.sync.Mutex<Map<str, str>> = no_regions()
+
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let call = parse_json(std.text.from_utf8_lossy(req.body_bytes()), "the request") catch {
+            _ => return .Reply(http.Response.status(400))
+        }
+        let params = items_of(at(call, "params"))
+        let input: std.json.Value = params.get(0) ?? .Null
+        let method = text_at(call, "method")
+        let answer: Result<std.json.Value, Fail> = match method {
+            "Runtime.Build" => functions.with_permit(1) { try build_function(ctx, input) }
+            "Resource.Run.Create" => commands.with_permit(1) { try run_command(ctx, input, "{\"id\":\"run\",\"outs\":{}}") }
+            "Resource.Run.Update" => commands.with_permit(1) { try run_command(ctx, at(input, "news"), "{\"outs\":{}}") }
+            // Held across the call, so two components can't both create a region's buckets.
+            "Provider.Aws.Bootstrap" => regions.with { mut seen => try bootstrap_region(ctx, text_at(input, "region"), mut seen) }
+            _ => .Err(unknown_method(method))
+        }
+        let out = std.json.object()
+        out.push("id", at(call, "id"))
+        match answer {
+            .Ok(result) => {
+                out.push("result", result)
+                out.push("error", .Null)
+            }
+            .Err(e) => {
+                out.push("result", .Null)
+                out.push("error", str_value(e.message))
+            }
+        }
+        .Reply(http.Response.text(200, out.finish().encode()).with_content_type("application/json"))
+    }
+}
+
+/// SST's client treats "rpc: can't find" as "nothing to do", which is right only for actions SST
+/// itself leaves out. Anything ssb is missing must stop the deploy instead of silently skipping it.
+pub fn unknown_method(method: str) -> Fail {
+    if method == "Resource.Run.Delete" { return Fail { message: "rpc: can't find method $method" } }
+    Fail { message: "ssb does not support $method yet. Deploy this app with sst $SST_VERSION." }
+}
+
+priv fn bootstrap_region(ctx: RpcContext, wanted: str, mut seen: Map<str, str>) -> std.json.Value
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Fail }
+{
+    let .Some(aws) = ctx.aws else { fail Fail { message: "aws provider not found" } }
+    if wanted.is_empty() || wanted == aws.aws_region { return aws.boot.clone() }
+    if seen.lookup(wanted) is .Some(text) { return parse_json(text, "the bootstrap")? }
+    let boot = aws.bootstrap(wanted)?
+    seen.insert(wanted.clone(), boot.encode())
+    boot
+}
+
+/// Runs a component's build command and shows its output.
+priv fn run_command(ctx: RpcContext, input: std.json.Value, answer: str) -> std.json.Value
+    needs { std.sys.Process, std.sys.Stdio } fails { Fail }
+{
+    let env = ctx.env.clone()
+    let extra = at(input, "env")
+    for key in keys_of(extra) { env_set(mut env, key, text_at(extra, key)) }
+    let out = run("sh", ["-c", "exec 2>&1\n${text_at(input, "command")}"], text_at(input, "cwd"), env)?
+    say(out_text(out).trim())
+    if out.status is .Code(code) {
+        if code == 0 { return parse_json(answer, "the answer")? }
+        fail Fail { message: "command exited with code $code" }
+    }
+    fail Fail { message: "command was killed" }
+}
+
+const HANDLER_EXTENSIONS: [str; 8] = [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"]
+
+/// `src/api.handler` as (`src/api`, `.handler`).
+pub fn split_handler(handler: str) -> (str, str) {
+    let slash: u64 = 0
+    for i in 0..handler.len() { if handler.byte(i) == '/' { slash = i } }
+    let dot = handler.len()
+    for i in slash..handler.len() { if handler.byte(i) == '.' { dot = i } }
+    (handler[0..dot].clone(), handler[dot..handler.len()].clone())
+}
+
+priv fn build_function(ctx: RpcContext, input: std.json.Value) -> std.json.Value
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Fail }
+{
+    let handler = text_at(input, "handler")
+    let bundle = text_at(input, "bundle")
+    let out = bundle.clone()
+    let errors: Vec<str> = []
+    let maps: Vec<str> = []
+    if bundle.is_empty() {
+        let runtime = text_at(input, "runtime")
+        if !runtime.starts_with("node") {
+            fail Fail { message: "ssb builds nodejs functions only, not \"$runtime\". Deploy this app with sst $SST_VERSION, or pass a prebuilt `bundle`." }
+        }
+        out = "${ctx.work}/artifacts/${text_at(input, "functionID")}-src"
+        remove_tree(out)?
+        make_dirs(parent_of(out))?
+        // The mode ends up in the zip, and so in the code hash: 0755, as SST creates it.
+        std.sys.Fs.create_dir_mode(out, 493) catch { e => fail io_fail("could not create $out", e) }
+        let (base, name) = split_handler(handler)
+        let file = ""
+        for ext in HANDLER_EXTENSIONS {
+            let candidate = std.path.join(ctx.root, "$base$ext")
+            if file.is_empty() && exists(candidate) { file = candidate }
+        }
+        if file.is_empty() { fail Fail { message: "Handler not found: $handler" } }
+        let props = at(input, "properties")
+        let spec = std.json.object()
+        spec.push("kind", str_value("function"))
+        spec.push("file", str_value(file))
+        spec.push("out", str_value(out))
+        spec.push("runtime", str_value(runtime))
+        spec.push("version", str_value(SST_VERSION))
+        spec.push("properties", props)
+        let built = build_js(ctx.data, ctx.work, ctx.root, ctx.env, spec.finish())?
+        errors = built.errors.clone()
+        if errors.is_empty() {
+            if props.get_view("sourceMap") is .None {
+                for f in built.files { if f.ends_with(".map") { maps.push(f.clone()) } }
+            }
+            install_packages(ctx, props, built.externals, file, out)?
+        }
+        handler = "bundle$name"
+    }
+    let key = text_at(input, "encryptionKey")
+    if !key.is_empty() && errors.is_empty() {
+        // SST decrypts this at start-up with a zero nonce; the key is generated per function.
+        let plain = go_json(at(input, "links"))
+        let nonce: Vec<u8> = Vec.filled(NONCE, 0)
+        let sealed = seal(key, nonce, plain)?
+        write_text_bytes("$out/resource.enc", sealed[NONCE..sealed.len()])?
+    }
+    let answer = std.json.object()
+    answer.push("out", str_value(out))
+    answer.push("handler", str_value(handler))
+    answer.push("errors", str_list(errors)?)
+    answer.push("sourcemaps", str_list(maps)?)
+    answer.finish()
+}
+
+/// A map as Go's encoder writes it: keys sorted, and `<`, `>` and `&` escaped. Matching it keeps a
+/// function's code hash the same whichever tool deploys it.
+pub fn go_json(v: std.json.Value) -> str {
+    if v.is_null() { return "null" }
+    let keys = keys_of(v)
+    keys.sort()
+    let sorted = std.json.object()
+    for key in keys { sorted.push(key, at(v, key)) }
+    sorted.finish().encode().replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
+}
+
+priv fn write_text_bytes(path: str, bytes: [u8]) needs { std.sys.Fs } fails { Fail } {
+    std.sys.Fs.write_atomic(path, bytes) catch { e => fail io_fail("could not write $path", e) }
+}
+
+pub fn str_list(items: Vec<str>) -> std.json.Value fails { Fail } {
+    let parts: Vec<str> = []
+    for item in items { parts.push(std.json.encode(item)) }
+    parse_json("[${std.text.join(parts, ",")}]", "a list")?
+}
+
+/// Installs packages that can't be bundled, for the function's own platform.
+priv fn install_packages(ctx: RpcContext, props: std.json.Value, externals: Vec<str>, file: str, out: str)
+    needs { std.sys.Process, std.sys.Fs } fails { Fail }
+{
+    let install = at(props, "install")
+    let packages = keys_of(install)
+    let kept_out = text_items(at(at(props, "esbuild"), "external"))
+    for native in ["sharp", "pg-native"] {
+        if externals.contains(native) && !kept_out.contains(native) && !packages.contains(native) { packages.push(native.clone()) }
+    }
+    if packages.is_empty() { return }
+    let dir = parent_of(file)
+    while !exists("$dir/package.json") {
+        let up = parent_of(dir)
+        if up == dir { fail Fail { message: "nodejs.install needs a package.json above $file" } }
+        dir = up
+    }
+    let declared = at(parse_json(read_text("$dir/package.json")?, "$dir/package.json")?, "dependencies")
+    let deps: std.json.Value = std.json.object().finish()
+    for name in packages {
+        let version = text_at(install, name)
+        if version.is_empty() || version == "*" { version = text_at(declared, name) }
+        if version.is_empty() { version = "*" }
+        for prefix in ["catalog:", "workspace:", "file:", "link:", "portal:", "patch:"] {
+            if version.starts_with(prefix) {
+                fail Fail { message: "could not determine an npm-compatible version for \"$name\" in nodejs.install: found \"$version\"; pin the version explicitly" }
+            }
+        }
+        deps = with_key(deps, name, str_value(version))
+    }
+    write_text("$out/package.json", with_key(.Null, "dependencies", deps).encode())?
+    let arch = if text_at(props, "architecture") == "arm64" { "arm64" } else { "x64" }
+    let args: Vec<str> = ["install", "--force", "--platform=linux", "--os=linux", "--arch=$arch", "--cpu=$arch"]
+    if packages.contains("sharp") { args.push("--libc=glibc") }
+    let _ = run_ok("npm install for $file", "npm", args, out, ctx.env)?
+}
+
+/// Serves until its task is cancelled. `port` becomes the port, or `1` if it could not listen.
+pub fn serve_rpc(pool: http.WorkerPool, port: std.sync.Atomic<u32>)
+    needs { http.SseHub, std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    provide { http.Ticker.None, http.PipeLane.None, RpcRoutes, http.WorkerLane.FromPool(pool) } {
+        try {
+            let limits = http.Config { max_body: MAX_REQUEST }
+            let (srv, handle) = http.BoundServer.bind(http.ServerConfig { config: limits, drain_ms: 0 })?
+            defer handle.release()
+            port.store(srv.port().to_u32(), .Release)
+            srv.run()?
+        } catch { _ => port.store(1, .Release) }
+    }
+}

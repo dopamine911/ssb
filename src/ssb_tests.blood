@@ -1,0 +1,179 @@
+/// Behavior SST users and other SST versions depend on.
+namespace ssb
+
+priv fn json(text: str) -> std.json.Value { std.json.Value.parse(text) ?? .Null }
+
+test "newer update ids sort first and match SST's encoding" {
+    // ~1700000000000 in 48 bits, computed in JavaScript.
+    assert id_from(1_700_000_000_000, [1, 2, 3, 4, 5, 255]) == "fe74301a97ff0102030405ff"
+    assert id_from(1_700_000_000_001, [0, 0, 0, 0, 0, 0]) < id_from(1_700_000_000_000, [0, 0, 0, 0, 0, 0])
+}
+
+test "secrets sealed by OpenSSL open, and a wrong key or a changed byte does not" {
+    let key = std.enc.base64_str(Vec.filled<u8>(32, 9), .Standard)
+    let nonce = Vec.filled<u8>(12, 5)
+    let plain = "{\"A\":\"b\"}"
+    let sealed = seal(key, nonce, plain)?
+    assert std.enc.hex_str(sealed) == "050505050505050505050505b455f77431fa7e6f3fb1b057863a47807aefaba8f2ddc346de"
+    assert std.text.from_utf8_lossy(unseal(key, sealed)?) == plain
+    let wrong = std.enc.base64_str(Vec.filled<u8>(32, 8), .Standard)
+    assert (try unseal(wrong, sealed)) is .Err(_)
+    sealed[14] = sealed[14] ^ 1
+    assert (try unseal(key, sealed)) is .Err(_)
+    assert (try unseal("", sealed)) is .Err(_)
+    assert (try unseal(key, [1, 2])) is .Err(_)
+}
+
+test "only one update can hold a stage's lock" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("ssb")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let home = Home.Local(dir.path().clone())
+        let first = home.lock("app", "dev", "deploy", "")?
+        assert (try home.lock("app", "dev", "deploy", "")) is .Err(e) && e.message == LOCKED
+        let _ = home.lock("app", "other", "deploy", "")?
+        assert home.force_unlock("app", "dev")?
+        assert !home.force_unlock("app", "dev")?
+        // Unlocking closes the interrupted update's record.
+        let record = json(std.text.from_utf8_lossy(home.read("update", "app", "dev/${first.id}")? ?? []))
+        assert !text_at(record, "timeCompleted").is_empty()
+        assert items_of(at(record, "errors")).len() == 1
+        let _ = home.lock("app", "dev", "remove", "")?
+    }
+}
+
+test "an app's config is checked and normalized" {
+    let app = normalize_app(json(r#"{"name":"shop","home":"aws","providers":{"random":"4.16.6"}}"#), "dev")?
+    assert text_at(app, "stage") == "dev"
+    assert text_at(app, "removal") == "retain"
+    assert text_at(at(at(app, "providers"), "random"), "version") == "4.16.6"
+    assert at(at(app, "providers"), "aws").is_object()
+    for bad in [
+        r#"{"home":"aws"}"#,
+        r#"{"name":"1shop","home":"aws"}"#,
+        r#"{"name":"shop_x","home":"aws"}"#,
+        r#"{"name":"shop"}"#,
+        r#"{"name":"shop","home":"cloudflare"}"#,
+        r#"{"name":"shop","home":"aws","removal":"delete"}"#,
+        r#"{"name":"shop","home":"aws","providers":{"stripe":true}}"#,
+        r#"{"name":"shop","home":"aws","providers":{"stripe":{}}}"#,
+        r#"{"name":"shop","home":"aws","version":"4.9.2"}"#,
+        r#"{"name":"shop","home":"aws","version":">= 5"}"#,
+    ] {
+        assert (try normalize_app(json(bad), "dev")) is .Err(_)
+    }
+    for good in ["4.9.3", "~4.9", ">= 4.0.0", "^4.1.0"] {
+        let _ = normalize_app(json("{\"name\":\"shop\",\"home\":\"aws\",\"version\":\"$good\"}"), "dev")?
+    }
+}
+
+test "shared stage names are never guessed from the user name" {
+    assert personal_stage("Jane.Doe_1") == "janedoe1"
+    assert personal_stage("root") == ""
+    assert personal_stage("Production") == ""
+}
+
+test "providers are reinstalled when the config changes" {
+    let locked: Vec<Provider> = [Provider { name: "aws", package: "@pulumi/aws", version: "7.20.0", alias: "aws" }]
+    assert !lock_is_stale(locked, json(r#"{"aws":{}}"#))
+    assert !lock_is_stale(locked, json(r#"{"aws":{"version":"7.20.0"}}"#))
+    assert lock_is_stale(locked, json(r#"{"aws":{"version":"7.21.0"}}"#))
+    assert lock_is_stale(locked, json(r#"{"aws":{},"random":{"version":"4.16.6"}}"#))
+    assert lock_is_stale(locked, json(r#"{"random":{"version":"4.16.6"}}"#))
+}
+
+test "provider packages get the import names SST gives them" {
+    assert provider_alias(json(r#"{"name":"@pulumi/aws","pulumi":{"resource":true}}"#)) == "aws"
+    assert provider_alias(json(r#"{"name":"@sst-provider/stripe-official","pulumi":{"name":"terraform-provider"}}"#)) == "stripeofficial"
+    assert provider_alias(json(r#"{"name":"@x/y","pulumi":{"name":"terraform-provider","parameterization":{"name":"up-stash"}}}"#)) == "upstash"
+}
+
+test "Pulumi gets provider options and targets for the right commands" {
+    let providers = json(r#"{"aws":{"region":"us-east-1","package":"p","defaultTags":{"tags":{"a":"b"}},"n":1}}"#)
+    let resources: Vec<std.json.Value> = [json(r#"{"urn":"urn:pulumi:dev::shop::sst:aws:Bucket::Files"}"#)]
+    let deploy = RunInput { command: "deploy", target: ["Files"], exclude: [], dev: false }
+    assert std.text.join(pulumi_args(deploy, "s", "e", providers, resources)?, " ") == "up --yes -f --stack s --non-interactive --event-log e --config aws:region=us-east-1 --config aws:defaultTags={\"tags\":{\"a\":\"b\"}} --target urn:pulumi:dev::shop::sst:aws:Bucket::Files --target-dependents"
+    let remove = RunInput { command: "remove", target: [], exclude: [], dev: false }
+    assert !pulumi_args(remove, "s", "e", providers, resources)?.contains("--config")
+    let missing = RunInput { command: "deploy", target: ["Nope"], exclude: [], dev: false }
+    assert (try pulumi_args(missing, "s", "e", providers, resources)) is .Err(_)
+}
+
+test "secrets in state are revealed, and links, versions, hints and outputs are read" {
+    let secret = "{\"4dabf18193072939515e22adb298388d\":\"1b47061264138c4ac30d75fd1eb44270\",\"plaintext\":\"\\\"s3cret\\\"\"}"
+    let done = read_completed(json("""
+{"resources":[
+ {"urn":"urn:pulumi:d::a::pulumi:pulumi:Stack::a-d","type":"pulumi:pulumi:Stack","outputs":{"url":"https://x","_protect":false,"key":$secret}},
+ {"urn":"urn:pulumi:d::a::sst:aws:Bucket::Files","type":"sst:aws:Bucket","outputs":{"_hint":"https://hint"}},
+ {"urn":"urn:pulumi:d::a::sst:aws:Vpc::Net","type":"sst:aws:Vpc","outputs":{}},
+ {"urn":"urn:pulumi:d::a::sst:sst:Version::NetVersion","type":"sst:sst:Version","outputs":{"target":"Net","version":2}},
+ {"urn":"urn:pulumi:d::a::sst:sst:LinkRef::FilesLinkRef","type":"sst:sst:LinkRef","outputs":{"target":"Files","properties":{"name":$secret}}}
+]}
+"""))
+    assert done.outputs.encode() == r#"{"url":"https://x","key":"s3cret"}"#
+    assert done.links.encode() == r#"{"Files":{"name":"s3cret"}}"#
+    assert at(done.versions, "Net").as_u64() == .Some(2)
+    assert at(done.versions, "Files").as_u64() == .Some(1)
+    assert keys_of(done.hints).len() == 1
+}
+
+test "each failed resource is reported once and Pulumi's echoes are not" {
+    let out = Outcome { problems: [], changes: [], finished: false, clean_exit: false }
+    let failed = json(r#"{"diagnosticEvent":{"severity":"error","urn":"urn:a","message":"denied"}}"#)
+    let _ = collect(failed, mut out)
+    let _ = collect(failed, mut out)
+    let _ = collect(json(r#"{"diagnosticEvent":{"severity":"error","message":"update failed"}}"#), mut out)
+    let _ = collect(json(r#"{"diagnosticEvent":{"severity":"info","message":"hello"}}"#), mut out)
+    assert out.problems.len() == 1
+    assert !out.finished
+    assert collect(json(r#"{"resOutputsEvent":{"metadata":{"op":"same"}}}"#), mut out)
+    assert out.changes.is_empty()
+    assert collect(json(r#"{"summaryEvent":{}}"#), mut out)
+    assert out.finished
+}
+
+test "resources are named by component" {
+    let bucket = "urn:pulumi:d::a::sst:aws:Bucket$$aws:s3/bucketV2:BucketV2::FilesBucket"
+    assert urn_name("urn:pulumi:d::a::t:t:T::odd::name") == "odd::name"
+    assert display_type(urn_type(bucket)) == "aws:s3:BucketV2"
+    let ui = Ui { color: false, command: "deploy" }
+    provide { std.sys.Stdio.Null } {
+        ui.show(json("{\"resourcePreEvent\":{\"metadata\":{\"urn\":\"$bucket\",\"new\":{\"parent\":\"urn:pulumi:d::a::sst:aws:Bucket::Files\"}}}}"), 0)
+    }
+    assert ui.describe(bucket) == "Files sst:aws:Bucket → FilesBucket aws:s3:BucketV2"
+}
+
+test "error text keeps the message and drops the wrapping" {
+    let wrapped = "Running program '/x' failed with an unhandled exception:\n<ref *1> VisibleError: Name taken\n  pick another\n    at run (/x:1:1)\n    at y"
+    assert std.text.join(error_lines(wrapped), "|") == "Name taken|  pick another"
+    assert std.text.join(error_lines("1 error occurred:\n\t* creating: AccessDenied: no\n\n"), "|") == "creating: AccessDenied: no"
+    assert error_lines("plain") == ["plain"]
+    assert strip_ansi("\u{1b}[31mréd\u{1b}[0m<{%reset%}>!") == "réd!"
+}
+
+test "linked resources get SST's TypeScript types" {
+    let types = infer_type(json(r#"{"B":{"type":"sst.aws.Bucket","name":"x"},"A":{"n":1,"on":true,"l":[1],"z":null}}"#), "  ", true)
+    assert types == "{\n    \"A\": {\n      \"l\": any\n      \"n\": number\n      \"on\": boolean\n      \"z\": any\n    }\n    \"B\": {\n      \"name\": string\n      \"type\": \"sst.aws.Bucket\"\n    }\n  }"
+}
+
+test "a method ssb lacks stops the deploy instead of being skipped" {
+    // SST's client ignores errors that start this way.
+    assert !unknown_method("Resource.Aws.KvKeys.Delete").message.starts_with("rpc: can't find")
+    assert unknown_method("Resource.Run.Delete").message.starts_with("rpc: can't find")
+}
+
+test "encrypted links match the bytes Go writes" {
+    assert go_json(json(r#"{"b":{"z":1,"a":"x&y"},"a":"<p>"}"#)) == r#"{"a":"\u003cp\u003e","b":{"z":1,"a":"x\u0026y"}}"#
+}
+
+test "handlers, property paths, AWS codes and secret commands are parsed" {
+    assert split_handler("src/v1.2/api.handler") == ("src/v1.2/api", ".handler")
+    assert split_handler("src/a.b.main") == ("src/a.b", ".main")
+    let v = json(r#"{"rules":[{"id":"a"}],"tags":{"t":"b"}}"#)
+    assert value_at(v, "rules[0].id") is .Some(found) && found.as_str() == .Some("a")
+    assert value_at(v, "rules[4].id") is .None
+    assert aws_code("\nAn error occurred (NoSuchKey) when calling the GetObject operation: gone") == "NoSuchKey"
+    assert aws_code("Unable to locate credentials") == ""
+    assert join_secret(["--stage", "x", "secret", "set", "A", "secret"]) == ["--stage", "x", "secret-set", "A", "secret"]
+    assert valid_secret_name("Api_Key2") && !valid_secret_name("api") && !valid_secret_name("A-b") && !valid_secret_name("")
+}

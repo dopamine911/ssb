@@ -1,0 +1,17 @@
+Package {
+    name: "ssb"
+    version: "0.1.0"
+    src: "src"
+    entry: "ssb.main"
+    toolchain: "0.0.27"
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "semver", source: .Blood }
+        Dep { name: "config", source: .Blood, caps: [.Env, .Fs] }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["http", "tls"], source: .Blood, caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+    ]
+}

@@ -1,0 +1,179 @@
+/// Failure type, JSON helpers, files and child processes shared by every part of ssb.
+namespace ssb
+
+/// Something the user has to read. An empty message means it was already shown.
+@derive(Eq, Show)
+pub struct Fail { pub message: str }
+
+pub const SST_VERSION: str = "4.9.3"
+pub const PULUMI_VERSION: str = "v3.215.0"
+
+pub fn io_fail(what: str, e: std.sys.IoError) -> Fail { Fail { message: "$what: ${e.kind}" } }
+
+// JSON
+
+pub fn str_value(s: str) -> std.json.Value { std.json.Value.Str(s.clone()) }
+
+pub fn parse_json(text: str, what: str) -> std.json.Value fails { Fail } {
+    std.json.Value.parse(text) catch { std.json.Bad { .. } => fail Fail { message: "$what is not valid JSON" } }
+}
+
+/// The text at `key`, or `""` when it is absent or not a string.
+pub fn text_at(v: std.json.Value, key: str) -> str {
+    let found = v.get_view(key) ?? return ""
+    found.as_str() ?? ""
+}
+
+pub fn bool_at(v: std.json.Value, key: str) -> bool {
+    let found = v.get_view(key) ?? return false
+    found.as_bool() ?? false
+}
+
+/// The value at `key`, or null.
+pub fn at(v: std.json.Value, key: str) -> std.json.Value {
+    let found = v.get_view(key) ?? return .Null
+    found.to_owned()
+}
+
+/// `v` with `key` set, keeping the order of every other member.
+pub fn with_key(v: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    let placed = false
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] == key {
+                if !placed { out.push(key, value) }
+                placed = true
+            } else {
+                out.push(keys[i], values[i])
+            }
+        }
+    }
+    if !placed { out.push(key, value) }
+    out.finish()
+}
+
+pub fn without_key(v: std.json.Value, key: str) -> std.json.Value {
+    let out = std.json.object()
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] != key { out.push(keys[i], values[i]) }
+        }
+    }
+    out.finish()
+}
+
+pub fn keys_of(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if v is .Object { keys, .. } {
+        for i in 0..keys.len() { out.push(keys[i].clone()) }
+    }
+    out
+}
+
+pub fn items_of(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if v is .List { items } {
+        for i in 0..items.len() { out.push(items[i].clone()) }
+    }
+    out
+}
+
+// Files
+
+pub fn read_text(path: str) -> str needs { std.sys.Fs } fails { Fail } {
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => fail Fail { message: "could not read $path: $kind" },
+        std.Malformed { .. } => fail Fail { message: "$path is not UTF-8" },
+    }
+}
+
+/// Durable, atomic replacement. A new file is readable only by its owner.
+pub fn write_private(path: str, bytes: [u8]) needs { std.sys.Fs } fails { Fail } {
+    std.sys.Fs.write(path, bytes.to_vec()) catch { e => fail io_fail("could not write $path", e) }
+}
+
+pub fn write_text(path: str, text: str) needs { std.sys.Fs } fails { Fail } {
+    std.sys.Fs.write_atomic(path, text) catch { e => fail io_fail("could not write $path", e) }
+}
+
+pub fn make_dirs(path: str) needs { std.sys.Fs } fails { Fail } {
+    std.sys.Fs.make_dir_all(path) catch { e => fail io_fail("could not create $path", e) }
+}
+
+pub fn exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+pub fn remove_tree(path: str) needs { std.sys.Fs } fails { Fail } {
+    std.sys.Fs.remove_tree(path) catch { e => fail io_fail("could not remove $path", e) }
+}
+
+pub fn parent_of(path: str) -> str { std.path.parent(path) ?? "/" }
+
+// Environment, as `KEY=VALUE` entries
+
+pub fn env_get(env: Vec<str>, key: str) -> str {
+    let prefix = "$key="
+    for entry in env {
+        if entry.starts_with(prefix) { return entry[prefix.len()..entry.len()].clone() }
+    }
+    ""
+}
+
+pub fn env_set(mut env: Vec<str>, key: str, value: str) {
+    let prefix = "$key="
+    env.retain { entry => !entry.starts_with(prefix) }
+    env.push("$key=$value")
+}
+
+pub fn env_true(env: Vec<str>, key: str) -> bool {
+    let v = env_get(env, key)
+    v == "1" || v == "true"
+}
+
+// Child processes
+
+pub fn run(program: str, args: Vec<str>, cwd: str, env: Vec<str>) -> std.sys.BytesOutput needs { std.sys.Process } fails { Fail } {
+    let cmd = std.sys.Command { args: args.clone(), cwd: cwd.clone(), env: .Some(env.clone()), ..std.sys.command(program) }
+    let out = std.sys.run_bytes(cmd, 1_073_741_824) catch { e => fail io_fail("could not run $program", e) }
+    if out.truncated { fail Fail { message: "$program wrote more than 1 GiB of output" } }
+    out
+}
+
+pub fn succeeded(out: std.sys.BytesOutput) -> bool { out.status is .Code(0) }
+
+pub fn out_text(out: std.sys.BytesOutput) -> str { std.text.from_utf8_lossy(out.stdout) }
+
+pub fn err_text(out: std.sys.BytesOutput) -> str { std.text.from_utf8_lossy(out.stderr) }
+
+/// Runs `program` and returns its stdout, failing with everything it said when it exits non-zero.
+pub fn run_ok(what: str, program: str, args: Vec<str>, cwd: str, env: Vec<str>) -> str needs { std.sys.Process } fails { Fail } {
+    let out = run(program, args, cwd, env)?
+    if !succeeded(out) {
+        let said = "${err_text(out)}\n${out_text(out)}"
+        fail Fail { message: "$what failed\n${said.trim()}" }
+    }
+    out_text(out)
+}
+
+// Ids and time
+
+/// 24 hex digits: 48 bits of inverted milliseconds, then 48 random bits, so newer ids sort first.
+pub fn descending_id() -> str needs { std.sys.Clock, std.sys.Random } fails { Fail } {
+    id_from((std.sys.Clock.wall().ns / 1_000_000).to_u64(), random_bytes(6)?)
+}
+
+pub fn id_from(ms: u64, random: Vec<u8>) -> str {
+    let flipped = ms ^ std.u64.MAX
+    let bytes: Vec<u8> = []
+    for i in 0..6 { bytes.push(((flipped >> (40 - 8 * i)) & 255).to_u8()) }
+    for b in random { bytes.push(b) }
+    std.enc.hex_str(bytes)
+}
+
+pub fn random_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } fails { Fail } {
+    std.sys.Random.bytes(n) catch { _ => fail Fail { message: "the system could not supply random bytes" } }
+}
+
+pub fn now_text() -> str needs { std.sys.Clock } { std.time.format_rfc3339(std.sys.Clock.wall()) }
+
+pub fn sleep_ms(ms: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.Duration { ns: ms * 1_000_000 }) }
