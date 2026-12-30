@@ -34,13 +34,12 @@ Without `--stage`, it uses `SST_STAGE`, then `.sst/stage`, then your user name.
 | | |
 |---|---|
 | State home | `aws`, `local` |
-| Functions | Node.js, Python, Go, or a prebuilt `bundle` |
+| Functions | Node.js, Python, Go, Rust, or a prebuilt `bundle` |
 | Components | Those needing Pulumi providers, function builds, build commands or SST's AWS helpers, such as `StaticSite` and `Router` |
 
 Not supported yet; each stops with an error:
 
 - `sst dev`, and the `cloudflare` home
-- Rust functions
 - Cloudflare Workers, and DNS records on Cloudflare or Vercel
 - `providers.aws.assumeRoles`; use a profile that assumes the role
 - `catalog:` versions in `nodejs.install`
@@ -85,6 +84,13 @@ A function without compiled dependencies gets the same bundle from both tools, u
 Go functions need Go installed and a `go.mod` in the handler's folder or above it. The handler is a folder or a `.go` file. Code that needs cgo doesn't build.
 
 A handler in a folder below `go.mod` works. `sst` can't build those: it looks for a standard library package with that name.
+
+## Rust
+
+Rust functions need Rust and [Cargo Lambda](https://www.cargo-lambda.info). The handler is the path to a crate, such as `./crates/api/`. Add a binary's name to build that one: `./crates/api/.push`. Without a name, `ssb` builds the binary named after the package.
+
+- Crates inside a Cargo workspace work, and so do handlers without a binary name. `sst` fails on both.
+- Rust functions build one at a time, because Cargo Lambda can fail when two first builds overlap.
 
 ## Next.js
 
