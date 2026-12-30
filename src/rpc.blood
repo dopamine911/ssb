@@ -133,16 +133,20 @@ priv fn build_function(ctx: RpcContext, input: std.json.Value) -> std.json.Value
     let out = bundle.clone()
     let errors: Vec<str> = []
     let maps: Vec<str> = []
+    let runtime = text_at(input, "runtime")
     if bundle.is_empty() {
-        let runtime = text_at(input, "runtime")
-        if !runtime.starts_with("node") {
-            fail Fail { message: "ssb builds nodejs functions only, not \"$runtime\". Deploy this app with sst $SST_VERSION, or pass a prebuilt `bundle`." }
+        if !runtime.starts_with("node") && !runtime.starts_with("python") {
+            fail Fail { message: "ssb builds Node.js and Python functions only, not \"$runtime\". Deploy this app with sst $SST_VERSION, or pass a prebuilt `bundle`." }
         }
         out = "${ctx.work}/artifacts/${text_at(input, "functionID")}-src"
         remove_tree(out)?
         make_dirs(parent_of(out))?
         // The mode ends up in the zip, and so in the code hash: 0755, as SST creates it.
         std.sys.Fs.create_dir_mode(out, 493) catch { e => fail io_fail("could not create $out", e) }
+    }
+    if bundle.is_empty() && runtime.starts_with("python") {
+        handler = build_python(ctx, runtime, at(input, "properties"), handler, out)?
+    } else if bundle.is_empty() {
         let (base, name) = split_handler(handler)
         let file = ""
         for ext in HANDLER_EXTENSIONS {

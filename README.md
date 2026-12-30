@@ -34,13 +34,13 @@ Without `--stage`, it uses `SST_STAGE`, then `.sst/stage`, then your user name.
 | | |
 |---|---|
 | State home | `aws`, `local` |
-| Functions | Node.js, or a prebuilt `bundle` |
+| Functions | Node.js, Python, or a prebuilt `bundle` |
 | Components | Those needing Pulumi providers, function builds, build commands or SST's AWS helpers, such as `StaticSite` and `Router` |
 
 Not supported yet; each stops with an error:
 
 - `sst dev`, and the `cloudflare` home
-- Python, Go and Rust functions
+- Go and Rust functions, and Python container images
 - Cloudflare Workers, and DNS records on Cloudflare or Vercel
 - `providers.aws.assumeRoles`; use a profile that assumes the role
 - `catalog:` versions in `nodejs.install`
@@ -58,6 +58,19 @@ It doesn't generate Python or Ruby types.
 - Shared buckets are created only when AWS confirms the account has no SST bootstrap, not when the check fails.
 
 `StaticSite`, `Router` and `Nextjs` (Next.js 14.2) are tested on AWS. Other server-rendered sites, `Vector`, hosted zone lookups and the RDS role lookup use ported code that has not run against AWS yet.
+
+## Python
+
+Python functions need [uv](https://docs.astral.sh/uv/) and a `pyproject.toml` at the project root. Each function's package needs its own `pyproject.toml` with a build backend.
+
+`ssb` packages some functions differently from `sst`:
+
+- Dependencies are installed for the function's `runtime`. `sst` uses whichever Python `uv` finds locally, which can ship compiled code that Lambda can't load.
+- For Python 3.11 and older, only builds that support Lambda's older Linux are used. If a compiled dependency has none, the build fails.
+- Packages in nested folders work, as do packages named differently from their folder.
+- Your `.venv` is not changed. `sst` runs `uv sync`.
+
+A function without compiled dependencies gets the same bundle from both tools, unless its package is one of those `sst` can't place.
 
 ## Next.js
 
