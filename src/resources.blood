@@ -1,0 +1,608 @@
+/// AWS work SST's components need and Pulumi's providers don't do: site uploads, router entries,
+/// CDN invalidations and a few lookups. Inputs and outputs match SST 4.9.3 (see THIRD_PARTY_NOTICES).
+namespace ssb
+
+/// Resources whose every action SST has is handled by `aws_resource` or the RPC worker.
+const PORTED: [str; 11] = [
+    "Run", "Aws.BucketFiles", "Aws.DistributionDeploymentWaiter", "Aws.DistributionInvalidation",
+    "Aws.FunctionEnvironmentUpdate", "Aws.HostedZoneLookup", "Aws.KvKeys", "Aws.KvRoutesUpdate",
+    "Aws.OriginAccessControl", "Aws.RdsRoleLookup", "Aws.VectorTable",
+]
+
+/// Whether ssb answers every action SST has for this method's resource.
+pub fn is_ported(method: str) -> bool {
+    for name in PORTED { if method.starts_with("Resource.$name.") { return true } }
+    false
+}
+
+pub fn aws_resource(ctx: RpcContext, method: str, input: std.json.Value) -> std.json.Value
+    needs { AwsApi, std.sys.Clock, std.sys.Random } fails { Fail }
+{
+    if !is_ported(method) { fail unknown_method(method) }
+    let .Some(aws) = ctx.aws else { fail Fail { message: "aws provider not found" } }
+    let news = at(input, "news")
+    let olds = at(input, "olds")
+    let outs = at(input, "outs")
+    match method {
+        "Resource.Aws.BucketFiles.Create" => {
+            sync_files(aws, input, .Null)?
+            created("files", kept(input, FILES_OUT))
+        }
+        "Resource.Aws.BucketFiles.Update" => {
+            sync_files(aws, news, olds)?
+            updated(kept(news, FILES_OUT))
+        }
+        "Resource.Aws.BucketFiles.Delete" => {
+            let bucket = text_at(outs, "bucketName")
+            if !bucket.is_empty() { delete_objects(aws.at_region(text_at(outs, "region")), bucket, file_keys(outs))? }
+            deleted()
+        }
+        "Resource.Aws.KvKeys.Create" => {
+            put_entries(aws, input, .Null)?
+            created("entries", kept(input, ENTRIES_OUT))
+        }
+        "Resource.Aws.KvKeys.Update" => {
+            put_entries(aws, news, olds)?
+            if bool_at(news, "purge") { purge_entries(aws, news, at(news, "entries"))? }
+            updated(kept(news, ENTRIES_OUT))
+        }
+        "Resource.Aws.KvKeys.Delete" => {
+            if !text_at(outs, "store").is_empty() { purge_entries(aws, outs, .Null)? }
+            deleted()
+        }
+        "Resource.Aws.KvRoutesUpdate.Create" => {
+            change_routes(aws, input, "", text_at(input, "entry"))?
+            created("${text_at(input, "store")}:${route_key(input)}", kept(input, ROUTE_OUT))
+        }
+        "Resource.Aws.KvRoutesUpdate.Update" => {
+            let same = text_at(news, "store") == text_at(olds, "store") && route_key(news) == route_key(olds)
+            if !same { change_routes(aws, olds, text_at(olds, "entry"), "")? }
+            change_routes(aws, news, if same { text_at(olds, "entry") } else { "" }, text_at(news, "entry"))?
+            updated(kept(news, ROUTE_OUT))
+        }
+        "Resource.Aws.KvRoutesUpdate.Delete" => {
+            change_routes(aws, outs, text_at(outs, "entry"), "")?
+            deleted()
+        }
+        "Resource.Aws.DistributionInvalidation.Create" => {
+            invalidate(aws, input)?
+            created("invalidation", empty())
+        }
+        "Resource.Aws.DistributionInvalidation.Update" => {
+            invalidate(aws, news)?
+            updated(empty())
+        }
+        "Resource.Aws.DistributionDeploymentWaiter.Create" => {
+            await_distribution(aws, input)?
+            created("waiter", with_key(.Null, "isDone", .Bool(true)))
+        }
+        "Resource.Aws.DistributionDeploymentWaiter.Update" => {
+            await_distribution(aws, news)?
+            updated(with_key(.Null, "isDone", .Bool(true)))
+        }
+        "Resource.Aws.OriginAccessControl.Create" => created(create_access_control(aws, text_at(input, "name"))?, empty())
+        "Resource.Aws.OriginAccessControl.Read" => {
+            let id = text_at(input, "id")
+            // An empty id tells Pulumi the resource is gone.
+            created(if access_control_etag(aws, id)? is .Some(_) { id } else { "" }, empty())
+        }
+        "Resource.Aws.OriginAccessControl.Delete" => {
+            let id = text_at(input, "id")
+            if access_control_etag(aws, id)? is .Some(etag) {
+                let _ = ask(aws, ["cloudfront", "delete-origin-access-control", "--id", id, "--if-match", etag])?
+            }
+            deleted()
+        }
+        "Resource.Aws.HostedZoneLookup.Create" => {
+            let id = find_zone(aws, text_at(input, "domain"))?
+            created(id, with_key(.Null, "zoneId", str_value(id)))
+        }
+        "Resource.Aws.HostedZoneLookup.Update" => updated(with_key(.Null, "zoneId", str_value(find_zone(aws, text_at(news, "domain"))?)))
+        "Resource.Aws.FunctionEnvironmentUpdate.Create" => {
+            merge_environment(aws, input)?
+            created(text_at(input, "functionName"), empty())
+        }
+        "Resource.Aws.FunctionEnvironmentUpdate.Update" => {
+            merge_environment(aws, news)?
+            updated(empty())
+        }
+        "Resource.Aws.FunctionEnvironmentUpdate.Read" => created(text_at(input, "id"), empty())
+        "Resource.Aws.RdsRoleLookup.Create" => {
+            await_role(aws, text_at(input, "name"))?
+            created("lookup", empty())
+        }
+        "Resource.Aws.RdsRoleLookup.Update" => {
+            await_role(aws, text_at(news, "name"))?
+            updated(empty())
+        }
+        "Resource.Aws.VectorTable.Create" => {
+            prepare_table(aws, input, false)?
+            created(text_at(input, "tableName"), kept(input, ["dimension"]))
+        }
+        "Resource.Aws.VectorTable.Update" => {
+            prepare_table(aws, news, at(news, "dimension").encode() != at(olds, "dimension").encode())?
+            updated(kept(news, ["dimension"]))
+        }
+        _ => fail unknown_method(method)
+    }
+}
+
+// Answers
+
+const FILES_OUT: [str; 4] = ["bucketName", "files", "purge", "region"]
+const ENTRIES_OUT: [str; 4] = ["store", "entries", "purge", "namespace"]
+const ROUTE_OUT: [str; 4] = ["store", "key", "entry", "namespace"]
+
+priv fn empty() -> std.json.Value { std.json.object().finish() }
+priv fn deleted() -> std.json.Value { parse_json("0", "the answer") ?? .Null }
+priv fn updated(outs: std.json.Value) -> std.json.Value { with_key(.Null, "outs", outs) }
+priv fn created(id: str, outs: std.json.Value) -> std.json.Value { with_key(with_key(.Null, "id", str_value(id)), "outs", outs) }
+
+/// The named members of `v`, leaving out empty ones as SST's state does.
+pub fn kept(v: std.json.Value, names: [str]) -> std.json.Value {
+    let out = std.json.object()
+    for name in names {
+        let value = at(v, name)
+        let text = value.encode()
+        if text != "null" && text != "false" && text != "\"\"" && text != "[]" && text != "{}" { out.push(name, value) }
+    }
+    out.finish()
+}
+
+// Calls
+
+priv fn ask(aws: Aws, args: Vec<str>) -> std.json.Value needs { AwsApi } fails { Fail } {
+    aws.call(args) catch { e => fail e.to_fail() }
+}
+
+priv fn send(aws: Aws, args: Vec<str>, body: std.json.Value) -> std.json.Value
+    needs { AwsApi, std.sys.Clock, std.sys.Random } fails { AwsError }
+{
+    aws.call_with(args, "--cli-input-json", body.encode())?
+}
+
+// Bucket files
+
+const DELETE_LIMIT: u64 = 1000
+
+priv fn file_keys(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in items_of(at(v, "files")) { out.push(text_at(f, "key")) }
+    out
+}
+
+priv fn file_stamp(f: std.json.Value) -> str { "${text_at(f, "hash")}\n${text_at(f, "cacheControl")}\n${text_at(f, "contentType")}" }
+
+/// Files that are new or differ from the last deploy, by content or by header.
+pub fn changed_files(files: Vec<std.json.Value>, before: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    let known: Map<str, str> = Map.new()
+    for f in before { if !text_at(f, "hash").is_empty() { known.insert(text_at(f, "key"), file_stamp(f)) } }
+    let out: Vec<std.json.Value> = []
+    for f in files {
+        if known.lookup(text_at(f, "key")) is .Some(stamp) && stamp == file_stamp(f) { continue }
+        out.push(f.clone())
+    }
+    out
+}
+
+/// Splits files into uploads that share their headers. Pages come last, so none is ever served
+/// before the assets it refers to.
+pub fn upload_groups(files: Vec<std.json.Value>) -> Vec<Vec<std.json.Value>> {
+    let out: Vec<Vec<std.json.Value>> = []
+    for pages in [false, true] {
+        let names: Vec<str> = []
+        for f in files {
+            if text_at(f, "key").ends_with(".html") != pages { continue }
+            let name = "${text_at(f, "contentType")}\n${text_at(f, "cacheControl")}"
+            if !names.contains(name) { names.push(name) }
+        }
+        for name in names {
+            let group: Vec<std.json.Value> = []
+            for f in files {
+                if text_at(f, "key").ends_with(".html") != pages { continue }
+                if "${text_at(f, "contentType")}\n${text_at(f, "cacheControl")}" == name { group.push(f.clone()) }
+            }
+            out.push(group)
+        }
+    }
+    out
+}
+
+priv fn sync_files(aws: Aws, news: std.json.Value, olds: std.json.Value)
+    needs { AwsApi, std.sys.Clock, std.sys.Random } fails { Fail }
+{
+    let bucket = text_at(news, "bucketName")
+    let here = aws.at_region(text_at(news, "region"))
+    let same_bucket = bucket == text_at(olds, "bucketName")
+    let before: Vec<std.json.Value> = if same_bucket { items_of(at(olds, "files")) } else { [] }
+    for group in upload_groups(changed_files(items_of(at(news, "files")), before)) {
+        let files: Vec<Upload> = []
+        for f in group { files.push(Upload { source: text_at(f, "source"), key: text_at(f, "key") }) }
+        AwsApi.upload(here, bucket, files, text_at(group[0], "contentType"), text_at(group[0], "cacheControl")) catch { e => fail e.to_fail() }
+    }
+    if !bool_at(news, "purge") || !same_bucket { return }
+    let current = file_keys(news)
+    let live: Map<str, bool> = Map.new()
+    for key in current { live.insert(key.clone(), true) }
+    let stale: Vec<str> = []
+    for key in file_keys(olds) { if live.lookup(key) is .None { stale.push(key.clone()) } }
+    delete_objects(here, bucket, stale)?
+}
+
+priv fn delete_objects(aws: Aws, bucket: str, keys: Vec<str>)
+    needs { AwsApi, std.sys.Clock, std.sys.Random } fails { Fail }
+{
+    for batch in batches(keys, DELETE_LIMIT) {
+        let objects: Vec<std.json.Value> = []
+        for key in batch { objects.push(with_key(.Null, "Key", str_value(key))) }
+        let body = with_key(with_key(.Null, "Objects", list_of(move objects)), "Quiet", .Bool(true))
+        let answer = aws.call_with(["s3api", "delete-objects", "--bucket", bucket.clone()], "--delete", body.encode()) catch { e => fail e.to_fail() }
+        // S3 reports objects it could not delete in a successful answer.
+        let errors = items_of(at(answer, "Errors"))
+        if !errors.is_empty() { fail Fail { message: "could not delete ${text_at(errors[0], "Key")} from $bucket: ${text_at(errors[0], "Message")}" } }
+    }
+}
+
+pub fn batches(items: Vec<str>, size: u64) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    for i in 0..items.len() {
+        if i % size == 0 { out.push([]) }
+        let last = out.len() - 1
+        out[last].push(items[i].clone())
+    }
+    out
+}
+
+// CloudFront key-value store
+
+const KV_BATCH: u64 = 50
+/// Bytes of a route list per key.
+const ROUTE_CHUNK: u64 = 1000
+/// Each try waits 100 to 500 ms, so a store stays contended for about 30 s before this gives up.
+const KV_TRIES: u64 = 100
+
+priv fn kv_etag(aws: Aws, store: str) -> str needs { AwsApi } fails { AwsError } {
+    text_at(aws.call(["cloudfront-keyvaluestore", "describe-key-value-store", "--kvs-arn", store.clone()])?, "ETag")
+}
+
+/// Another writer changed the store after its version was read.
+pub fn is_conflict(e: AwsError) -> bool { e.code == "ConflictException" || e.message.contains("Pre-Condition failed") }
+
+priv fn kv_pause() needs { std.sys.Clock, std.sys.Random } fails { Fail } {
+    let random = random_bytes(2)?
+    let wide = random[0].to_u32() * 256 + random[1].to_u32()
+    sleep_ms(100 + (wide % 400).to_i64())
+}
+
+/// Applies `puts` and `deletes` if the store is still at `etag`; returns its new version.
+priv fn kv_write(aws: Aws, store: str, etag: str, puts: Vec<(str, str)>, deletes: Vec<str>) -> str
+    needs { AwsApi, std.sys.Clock, std.sys.Random } fails { AwsError }
+{
+    let body = with_key(with_key(.Null, "KvsARN", str_value(store)), "IfMatch", str_value(etag))
+    let put_items: Vec<std.json.Value> = []
+    for p in puts { put_items.push(with_key(with_key(.Null, "Key", str_value(p.0)), "Value", str_value(p.1))) }
+    let delete_items: Vec<std.json.Value> = []
+    for key in deletes { delete_items.push(with_key(.Null, "Key", str_value(key))) }
+    if !put_items.is_empty() { body = with_key(body, "Puts", list_of(move put_items)) }
+    if !delete_items.is_empty() { body = with_key(body, "Deletes", list_of(move delete_items)) }
+    text_at(send(aws, ["cloudfront-keyvaluestore", "update-keys"], body)?, "ETag")
+}
+
+/// Writes one batch whatever else changes in the store, since its keys belong to one site.
+priv fn kv_apply(aws: Aws, store: str, puts: Vec<(str, str)>, deletes: Vec<str>)
+    needs { AwsApi, std.sys.Clock, std.sys.Random } fails { Fail }
+{
+    for _ in 0..KV_TRIES {
+        let etag = kv_etag(aws, store) catch { e => fail e.to_fail() }
+        match try kv_write(aws, store, etag, puts, deletes) {
+            .Ok(_) => return
+            .Err(e) => if !is_conflict(e) { fail e.to_fail() }
+        }
+        kv_pause()?
+    }
+    fail Fail { message: "the key-value store $store kept changing; try again when other deploys are done" }
+}
+
+/// Entries that are new or changed, under their namespace.
+pub fn changed_entries(news: std.json.Value, olds: std.json.Value) -> Vec<(str, str)> {
+    let before: std.json.Value = if text_at(news, "store") == text_at(olds, "store") && text_at(news, "namespace") == text_at(olds, "namespace") { at(olds, "entries") } else { .Null }
+    let entries = at(news, "entries")
+    let out: Vec<(str, str)> = []
+    for key in keys_of(entries) {
+        if before.get_view(key) is .Some(_) && text_at(before, key) == text_at(entries, key) { continue }
+        out.push(("${text_at(news, "namespace")}:$key", text_at(entries, key)))
+    }
+    out
+}
+
+priv fn put_entries(aws: Aws, news: std.json.Value, olds: std.json.Value)
+    needs { AwsApi, std.sys.Clock, std.sys.Random } fails { Fail }
+{
+    let batch: Vec<(str, str)> = []
+    let store = text_at(news, "store")
+    for entry in changed_entries(news, olds) {
+        batch.push((entry.0.clone(), entry.1.clone()))
+        if batch.len() == KV_BATCH {
+            kv_apply(aws, store, batch, [])?
+            batch = []
+        }
+    }
+    if !batch.is_empty() { kv_apply(aws, store, batch, [])? }
+}
+
+/// Deletes every key of the namespace that `entries` doesn't have.
+priv fn purge_entries(aws: Aws, v: std.json.Value, entries: std.json.Value)
+    needs { AwsApi, std.sys.Clock, std.sys.Random } fails { Fail }
+{
+    let store = text_at(v, "store")
+    let prefix = "${text_at(v, "namespace")}:"
+    let listed = aws.call(["cloudfront-keyvaluestore", "list-keys", "--kvs-arn", store.clone()]) catch {
+        e => {
+            if e.code == "ResourceNotFoundException" { return }
+            fail e.to_fail()
+        }
+    }
+    let stale: Vec<str> = []
+    for item in items_of(at(listed, "Items")) {
+        let key = text_at(item, "Key")
+        if key.starts_with(prefix) && entries.get_view(key[prefix.len()..key.len()]) is .None { stale.push(key) }
+    }
+    for batch in batches(stale, KV_BATCH) { kv_apply(aws, store, [], batch)? }
+}
+
+// Router entries: one JSON list, shared by every site on the router
+
+priv fn route_key(v: std.json.Value) -> str { "${text_at(v, "namespace")}:${text_at(v, "key")}" }
+
+priv fn kv_get(aws: Aws, store: str, key: str) -> Option<str> needs { AwsApi } fails { AwsError } {
+    match try aws.call(["cloudfront-keyvaluestore", "get-key", "--kvs-arn", store.clone(), "--key", key.clone()]) {
+        .Ok(v) => .Some(text_at(v, "Value"))
+        .Err(e) => {
+            if e.code != "ResourceNotFoundException" { fail e }
+            .None
+        }
+    }
+}
+
+/// The routes at `key`, and how many chunks hold them (0 when they are in `key` itself).
+priv fn read_routes(aws: Aws, store: str, key: str) -> (Vec<str>, u64) needs { AwsApi } fails { AwsError } {
+    let text = kv_get(aws, store, key)? ?? return ([], 0)
+    let parts = at(std.json.Value.parse(text) ?? .Null, "parts").as_u64() ?? 0
+    if parts > 0 {
+        text = ""
+        for i in 0..parts {
+            text.push(kv_get(aws, store, "$key:$i")? ?? fail AwsError { code: "", message: "part $i of the routes at $key is missing" })
+        }
+    }
+    let list = std.json.Value.parse(text) ?? .Null
+    // Writing over something unreadable would drop every other site's route.
+    if list is .List { .. } { return (text_items(list), parts) }
+    fail AwsError { code: "", message: "the routes at $key are not a JSON list" }
+}
+
+/// What to write so `key` holds `routes`, given the chunks there before.
+pub fn route_writes(key: str, routes: Vec<str>, old_parts: u64) -> (Vec<(str, str)>, Vec<str>) fails { Fail } {
+    let puts: Vec<(str, str)> = []
+    let deletes: Vec<str> = []
+    let parts: u64 = 0
+    if routes.is_empty() {
+        deletes.push(key.clone())
+    } else {
+        let text = str_list(routes)?.encode()
+        if text.len() <= ROUTE_CHUNK {
+            puts.push((key.clone(), text))
+        } else {
+            let start: u64 = 0
+            while start < text.len() {
+                let end = std.num.min(start + ROUTE_CHUNK, text.len())
+                // Never cut inside a UTF-8 character.
+                while end < text.len() && text.byte(end) >= 128 && text.byte(end) < 192 { end -= 1 }
+                puts.push(("$key:$parts", text[start..end].clone()))
+                parts += 1
+                start = end
+            }
+            puts.push((key.clone(), "{\"parts\":$parts}"))
+        }
+    }
+    for i in parts..std.num.max(parts, old_parts) { deletes.push("$key:$i") }
+    (puts, deletes)
+}
+
+/// Takes `remove` out of the route list and puts `add` in; either may be empty. The list is
+/// rewritten only if nobody changed the store since it was read.
+priv fn change_routes(aws: Aws, v: std.json.Value, remove: str, add: str)
+    needs { AwsApi, std.sys.Clock, std.sys.Random } fails { Fail }
+{
+    let store = text_at(v, "store")
+    let key = route_key(v)
+    for _ in 0..KV_TRIES {
+        let etag = match try kv_etag(aws, store) {
+            .Ok(found) => found
+            .Err(e) => {
+                // Nothing to take a route out of once the store itself is gone.
+                if add.is_empty() && e.code == "ResourceNotFoundException" { return }
+                fail e.to_fail()
+            }
+        }
+        match try read_routes(aws, store, key) {
+            .Ok(found) => {
+                let routes: Vec<str> = []
+                for r in found.0 { if r != remove && r != add { routes.push(r.clone()) } }
+                if !add.is_empty() { routes.push(add.clone()) }
+                let (puts, deletes) = route_writes(key, routes, found.1)?
+                match try kv_write(aws, store, etag, puts, deletes) {
+                    .Ok(_) => return
+                    .Err(e) => if !is_conflict(e) { fail e.to_fail() }
+                }
+            }
+            .Err(e) => {
+                // A read that raced another writer is worth repeating; any other failure is real.
+                let now = kv_etag(aws, store) catch { again => fail again.to_fail() }
+                if now == etag { fail e.to_fail() }
+            }
+        }
+        kv_pause()?
+    }
+    fail Fail { message: "the routes in $store kept changing; try again when other deploys are done" }
+}
+
+// CloudFront distributions
+
+const FILE_PATHS: u64 = 3000
+const WILDCARD_PATHS: u64 = 15
+
+/// Splits paths into invalidations CloudFront accepts at once.
+pub fn invalidation_steps(paths: Vec<str>) -> Vec<Vec<str>> {
+    let files: Vec<str> = []
+    let wildcards: Vec<str> = []
+    for p in paths { if p.trim().ends_with("*") { wildcards.push(p.clone()) } else { files.push(p.clone()) } }
+    let out = batches(files, FILE_PATHS)
+    let more = batches(wildcards, WILDCARD_PATHS)
+    for i in 0..more.len() {
+        if i >= out.len() { out.push([]) }
+        for p in more[i] { out[i].push(p.clone()) }
+    }
+    out
+}
+
+priv fn invalidate(aws: Aws, input: std.json.Value)
+    needs { AwsApi, std.sys.Clock, std.sys.Random } fails { Fail }
+{
+    let distribution = text_at(input, "distributionId")
+    let steps = invalidation_steps(text_items(at(input, "paths")))
+    for step in steps {
+        let quantity = parse_json("${step.len()}", "the path count")?
+        let paths = with_key(with_key(.Null, "Quantity", quantity), "Items", str_list(step)?)
+        let batch = with_key(with_key(.Null, "CallerReference", str_value(descending_id()?)), "Paths", paths)
+        let body = with_key(with_key(.Null, "DistributionId", str_value(distribution)), "InvalidationBatch", batch)
+        let answer = send(aws, ["cloudfront", "create-invalidation"], body) catch { e => fail e.to_fail() }
+        if bool_at(input, "wait") || steps.len() > 1 {
+            let id = text_at(at(answer, "Invalidation"), "Id")
+            // The invalidation is under way whether or not waiting for it works out, as in SST.
+            let _ = try aws.call(["cloudfront", "wait", "invalidation-completed", "--distribution-id", distribution.clone(), "--id", id])
+        }
+    }
+}
+
+/// Waits up to five minutes for a distribution to reach every edge location.
+priv fn await_distribution(aws: Aws, input: std.json.Value) needs { AwsApi, std.sys.Clock } fails { Fail } {
+    if !bool_at(input, "wait") { return }
+    for _ in 0..60 {
+        let answer = ask(aws, ["cloudfront", "get-distribution", "--id", text_at(input, "distributionId")])?
+        if text_at(at(answer, "Distribution"), "Status") == "Deployed" { return }
+        sleep_ms(5000)
+    }
+}
+
+priv fn create_access_control(aws: Aws, name: str) -> str
+    needs { AwsApi, std.sys.Clock, std.sys.Random } fails { Fail }
+{
+    let letters = "abcdefghijklmnopqrstuvwxyz0123456789"
+    let full = "${name[0..std.num.min(name.len(), 55)]}-"
+    for b in random_bytes(8)? {
+        let i = b.to_u64() % letters.len()
+        full.push(letters[i..i + 1])
+    }
+    let config = std.json.object()
+    config.push("Name", str_value(full))
+    config.push("Description", str_value("Created by SST"))
+    config.push("OriginAccessControlOriginType", str_value("s3"))
+    config.push("SigningBehavior", str_value("always"))
+    config.push("SigningProtocol", str_value("sigv4"))
+    let body = with_key(.Null, "OriginAccessControlConfig", config.finish())
+    let answer = send(aws, ["cloudfront", "create-origin-access-control"], body) catch { e => fail e.to_fail() }
+    text_at(at(answer, "OriginAccessControl"), "Id")
+}
+
+/// The version of an origin access control, or none when it no longer exists.
+priv fn access_control_etag(aws: Aws, id: str) -> Option<str> needs { AwsApi } fails { Fail } {
+    match try aws.call(["cloudfront", "get-origin-access-control", "--id", id.clone()]) {
+        .Ok(v) => .Some(text_at(v, "ETag"))
+        .Err(e) => {
+            if e.code != "NoSuchOriginAccessControl" { fail e.to_fail() }
+            .None
+        }
+    }
+}
+
+// Lookups and small updates
+
+/// The id of the closest hosted zone that contains `domain`.
+pub fn zone_for(zones: Vec<std.json.Value>, domain: str) -> Option<str> {
+    let parts = domain.split(".")
+    for i in 0..parts.len() - 1 {
+        let name = ""
+        for j in i..parts.len() { name.push("${parts[j]}.") }
+        for zone in zones {
+            if text_at(zone, "Name") == name { return .Some(text_at(zone, "Id").replace("/hostedzone/", "")) }
+        }
+    }
+    .None
+}
+
+priv fn find_zone(aws: Aws, domain: str) -> str needs { AwsApi } fails { Fail } {
+    let zones = items_of(at(ask(aws, ["route53", "list-hosted-zones"])?, "HostedZones"))
+    zone_for(zones, domain) ?? fail Fail { message: "could not find hosted zone for domain $domain" }
+}
+
+/// Adds variables to a function that is already deployed, keeping the ones it has.
+priv fn merge_environment(aws: Aws, input: std.json.Value)
+    needs { AwsApi, std.sys.Clock, std.sys.Random } fails { Fail }
+{
+    let here = aws.at_region(text_at(input, "region"))
+    let name = text_at(input, "functionName")
+    let vars = at(at(ask(here, ["lambda", "get-function-configuration", "--function-name", name.clone()])?, "Environment"), "Variables")
+    let extra = at(input, "environment")
+    for key in keys_of(extra) { vars = with_key(vars, key, at(extra, key)) }
+    let body = with_key(with_key(.Null, "FunctionName", str_value(name)), "Environment", with_key(.Null, "Variables", vars))
+    let _ = send(here, ["lambda", "update-function-configuration"], body) catch { e => fail e.to_fail() }
+}
+
+/// Waits up to five minutes for a role AWS creates by itself the first time RDS is used.
+priv fn await_role(aws: Aws, name: str) needs { AwsApi, std.sys.Clock } fails { Fail } {
+    for _ in 0..60 {
+        match try aws.call(["iam", "get-role", "--role-name", name.clone()]) {
+            .Ok(_) => return
+            .Err(e) => if e.code != "NoSuchEntity" { fail e.to_fail() }
+        }
+        sleep_ms(5000)
+    }
+    fail Fail { message: "The IAM role \"$name\" does not exist yet. AWS creates it when an account first uses RDS; try again in a few minutes." }
+}
+
+// Vector tables
+
+/// Runs SQL through the RDS Data API. `done` lists the SQLSTATEs that mean it was done before.
+priv fn sql(aws: Aws, input: std.json.Value, statement: str, database: bool, done: Vec<str>)
+    needs { AwsApi, std.sys.Clock, std.sys.Random } fails { Fail }
+{
+    let body = std.json.object()
+    body.push("resourceArn", at(input, "clusterArn"))
+    body.push("secretArn", at(input, "secretArn"))
+    if database { body.push("database", at(input, "databaseName")) }
+    body.push("sql", str_value(statement))
+    match try send(aws, ["rds-data", "execute-statement"], body.finish()) {
+        .Ok(_) => return
+        .Err(e) => {
+            for state in done { if e.message.contains("SQLState: $state") { return } }
+            fail e.to_fail()
+        }
+    }
+}
+
+priv fn prepare_table(aws: Aws, input: std.json.Value, replace: bool)
+    needs { AwsApi, std.sys.Clock, std.sys.Random } fails { Fail }
+{
+    let table = text_at(input, "tableName")
+    sql(aws, input, "create database ${text_at(input, "databaseName")}", false, ["42P04"])?
+    if replace { sql(aws, input, "drop table if exists $table", true, [])? }
+    // The index names are the ones PostgreSQL picks for SST, which leaves them out and so adds
+    // another pair on every update.
+    for statement in [
+        "create extension if not exists vector",
+        "create extension if not exists pg_trgm",
+        "create table if not exists $table (id bigserial primary key, embedding vector(${at(input, "dimension").encode()}), metadata jsonb)",
+        "create index if not exists ${table}_embedding_idx on $table using hnsw (embedding vector_cosine_ops)",
+        "create index if not exists ${table}_metadata_idx on $table using gin (metadata)",
+    ] { sql(aws, input, statement, true, [])? }
+}

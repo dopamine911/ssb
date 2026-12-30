@@ -25,7 +25,7 @@ test "secrets sealed by OpenSSL open, and a wrong key or a changed byte does not
 }
 
 test "only one update can hold a stage's lock" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, AwsApi.Fake } {
         let dir = std.test.TempDir.with_prefix("ssb")?
         defer std.test.TempDir.close_quiet(move dir)
         let home = Home.Local(dir.path().clone())
@@ -158,8 +158,75 @@ test "linked resources get SST's TypeScript types" {
 
 test "a method ssb lacks stops the deploy instead of being skipped" {
     // SST's client ignores errors that start this way.
-    assert !unknown_method("Resource.Aws.KvKeys.Delete").message.starts_with("rpc: can't find")
+    assert !unknown_method("Resource.Cloudflare.WorkerScript.Delete").message.starts_with("rpc: can't find")
     assert unknown_method("Resource.Run.Delete").message.starts_with("rpc: can't find")
+    assert unknown_method("Resource.Aws.KvKeys.Diff").message.starts_with("rpc: can't find")
+}
+
+test "only files whose content or headers changed are uploaded" {
+    let old = json(r#"[{"key":"a.js","hash":"1","contentType":"t","cacheControl":"c"},{"key":"b.js","hash":"1","contentType":"t"},{"key":"c.js","contentType":"t"}]"#)
+    let new = json(r#"[{"key":"a.js","hash":"1","contentType":"t","cacheControl":"c"},{"key":"b.js","hash":"1","contentType":"t","cacheControl":"c"},{"key":"c.js","contentType":"t"},{"key":"d.js","hash":"1","contentType":"t"}]"#)
+    let keys: Vec<str> = []
+    for f in changed_files(items_of(new), items_of(old)) { keys.push(text_at(f, "key")) }
+    assert keys == ["b.js", "c.js", "d.js"]
+}
+
+test "pages upload after every asset, and headers are never mixed" {
+    let files = json(r#"[{"key":"index.html","contentType":"text/html"},{"key":"a.js","contentType":"js","cacheControl":"x"},{"key":"b.js","contentType":"js"},{"key":"c.js","contentType":"js","cacheControl":"x"}]"#)
+    let shape: Vec<str> = []
+    for group in upload_groups(items_of(files)) {
+        let keys: Vec<str> = []
+        for f in group { keys.push(text_at(f, "key")) }
+        shape.push(std.text.join(keys, "+"))
+    }
+    assert shape == ["a.js+c.js", "b.js", "index.html"]
+    assert is_plain_key(".well-known/x") && !is_plain_key("../x") && !is_plain_key("a//b") && !is_plain_key("/a")
+}
+
+test "router lists survive chunking and leave no old chunks behind" {
+    let small = route_writes("ns:routes", ["a"], 3)?
+    assert small.0.len() == 1 && small.0[0].1 == "[\"a\"]"
+    assert small.1 == ["ns:routes:0", "ns:routes:1", "ns:routes:2"]
+    let gone = route_writes("k", [], 0)?
+    assert gone.0.is_empty() && gone.1 == ["k"]
+    let routes: Vec<str> = []
+    for i in 0..300 { routes.push("url,é$i,example.com") }
+    let big = route_writes("k", routes, 1)?
+    let joined = ""
+    for i in 0..big.0.len() - 1 {
+        assert big.0[i].0 == "k:$i" && big.0[i].1.len() <= 1000
+        joined.push(big.0[i].1)
+    }
+    assert text_items(json(joined)) == routes
+    assert big.0[big.0.len() - 1].1 == "{\"parts\":${big.0.len() - 1}}"
+    assert big.1.is_empty()
+}
+
+test "store entries are compared within one store and namespace" {
+    let old = json(r#"{"store":"s","namespace":"n","entries":{"a":"1","b":"1"}}"#)
+    let new = json(r#"{"store":"s","namespace":"n","entries":{"a":"1","b":"2","c":""}}"#)
+    let changed = changed_entries(new, old)
+    assert changed.len() == 2 && changed[0].0 == "n:b" && changed[1].0 == "n:c"
+    assert changed_entries(new, with_key(old, "namespace", str_value("m"))).len() == 3
+    assert changed_entries(new, .Null).len() == 3
+}
+
+test "invalidations stay within CloudFront's limits" {
+    let paths: Vec<str> = []
+    for i in 0..3001 { paths.push("/$i") }
+    for i in 0..31 { paths.push("/$i/*") }
+    let steps = invalidation_steps(paths)
+    assert steps.len() == 3
+    assert steps[0].len() == 3015 && steps[1].len() == 16 && steps[2].len() == 1
+    assert invalidation_steps([]).is_empty()
+}
+
+test "a domain belongs to its closest hosted zone" {
+    let zones = items_of(json(r#"[{"Name":"example.com.","Id":"/hostedzone/A"},{"Name":"dev.example.com.","Id":"/hostedzone/B"}]"#))
+    assert zone_for(zones, "x.dev.example.com") == .Some("B")
+    assert zone_for(zones, "example.com") == .Some("A")
+    assert zone_for(zones, "notexample.com") is .None
+    assert zone_for(zones, "com") is .None
 }
 
 test "encrypted links match the bytes Go writes" {

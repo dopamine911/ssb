@@ -43,7 +43,7 @@ priv fn command_permits(ctx: RpcContext) -> std.sync.Semaphore { std.sync.Semaph
 priv fn no_regions() -> std.sync.Mutex<Map<str, str>> { std.sync.Mutex.new(Map.new<str, str>()) }
 
 pub layer RpcWorker(ctx: RpcContext): http.WorkerHandler
-    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    needs { AwsApi, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
 {
     let functions: std.sync.Semaphore = function_permits(ctx)
     let commands: std.sync.Semaphore = command_permits(ctx)
@@ -62,7 +62,7 @@ pub layer RpcWorker(ctx: RpcContext): http.WorkerHandler
             "Resource.Run.Update" => commands.with_permit(1) { try run_command(ctx, at(input, "news"), "{\"outs\":{}}") }
             // Held across the call, so two components can't both create a region's buckets.
             "Provider.Aws.Bootstrap" => regions.with { mut seen => try bootstrap_region(ctx, text_at(input, "region"), mut seen) }
-            _ => .Err(unknown_method(method))
+            _ => try aws_resource(ctx, method, input)
         }
         let out = std.json.object()
         out.push("id", at(call, "id"))
@@ -83,12 +83,12 @@ pub layer RpcWorker(ctx: RpcContext): http.WorkerHandler
 /// SST's client treats "rpc: can't find" as "nothing to do", which is right only for actions SST
 /// itself leaves out. Anything ssb is missing must stop the deploy instead of silently skipping it.
 pub fn unknown_method(method: str) -> Fail {
-    if method == "Resource.Run.Delete" { return Fail { message: "rpc: can't find method $method" } }
+    if is_ported(method) { return Fail { message: "rpc: can't find method $method" } }
     Fail { message: "ssb does not support $method yet. Deploy this app with sst $SST_VERSION." }
 }
 
 priv fn bootstrap_region(ctx: RpcContext, wanted: str, mut seen: Map<str, str>) -> std.json.Value
-    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Fail }
+    needs { AwsApi, std.sys.Random } fails { Fail }
 {
     let .Some(aws) = ctx.aws else { fail Fail { message: "aws provider not found" } }
     if wanted.is_empty() || wanted == aws.aws_region { return aws.boot.clone() }

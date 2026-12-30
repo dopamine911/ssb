@@ -27,7 +27,7 @@ priv fn read_optional(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails {
 }
 
 pub fn Home.read(h: Home, kind: str, app: str, stage: str) -> Option<Vec<u8>>
-    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Fail }
+    needs { AwsApi, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Fail }
 {
     match h {
         .Local(root) => read_optional(local_path(root, kind, app, stage))?
@@ -36,27 +36,23 @@ pub fn Home.read(h: Home, kind: str, app: str, stage: str) -> Option<Vec<u8>>
 }
 
 priv fn read_object(aws: Aws, key: str) -> Option<Vec<u8>>
-    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Fail }
+    needs { AwsApi, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Fail }
 {
-    make_dirs(aws.scratch)?
-    let out = std.path.join(aws.scratch, descending_id()?)
-    defer { std.sys.Fs.remove_tree(out) ?? () }
-    // The CLI creates its output file with the umask, so create it privately first.
-    write_private(out, "")?
     let bucket = text_at(aws.boot, "state")
-    let got = try aws.call(["s3api", "get-object", "--bucket", bucket.clone(), "--key", key.clone(), out.clone()])
-    if got is .Err(e) {
-        if e.code == "NoSuchKey" { return .None }
-        if e.code == "NoSuchBucket" {
-            fail Fail { message: "The state bucket $bucket is missing. Recreate it, or delete the /sst/bootstrap SSM parameter to start over." }
+    match try AwsApi.get_object(aws, bucket, key) {
+        .Ok(bytes) => .Some(bytes)
+        .Err(e) => {
+            if e.code == "NoSuchKey" { return .None }
+            if e.code == "NoSuchBucket" {
+                fail Fail { message: "The state bucket $bucket is missing. Recreate it, or delete the /sst/bootstrap SSM parameter to start over." }
+            }
+            fail e.to_fail()
         }
-        fail e.to_fail()
     }
-    read_optional(out)?
 }
 
 pub fn Home.write(h: Home, kind: str, app: str, stage: str, bytes: [u8])
-    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Fail }
+    needs { AwsApi, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Fail }
 {
     match h {
         .Local(root) => {
@@ -65,7 +61,7 @@ pub fn Home.write(h: Home, kind: str, app: str, stage: str, bytes: [u8])
             write_private(path, bytes)?
         }
         .Remote(aws) => {
-            let _ = aws.call_with(put_args(aws, state_key(kind, app, stage)), "--body", "", bytes) catch { e => fail e.to_fail() }
+            let _ = aws.call_with(put_args(aws, state_key(kind, app, stage)), "--body", bytes) catch { e => fail e.to_fail() }
         }
     }
 }
@@ -74,7 +70,7 @@ priv fn put_args(aws: Aws, key: str) -> Vec<str> {
     ["s3api", "put-object", "--bucket", text_at(aws.boot, "state"), "--key", key.clone(), "--content-type", "application/json"]
 }
 
-pub fn Home.remove(h: Home, kind: str, app: str, stage: str) needs { std.sys.Process, std.sys.Fs } fails { Fail } {
+pub fn Home.remove(h: Home, kind: str, app: str, stage: str) needs { AwsApi, std.sys.Fs } fails { Fail } {
     match h {
         .Local(root) => remove_tree(local_path(root, kind, app, stage))?
         .Remote(aws) => {
@@ -84,18 +80,17 @@ pub fn Home.remove(h: Home, kind: str, app: str, stage: str) needs { std.sys.Pro
 }
 
 /// Drops event logs and snapshots of a removed stage. Like SST, a local home keeps them.
-pub fn Home.cleanup(h: Home, app: str, stage: str) needs { std.sys.Process } fails { Fail } {
+pub fn Home.cleanup(h: Home, app: str, stage: str) needs { AwsApi } fails { Fail } {
     let .Remote(aws) = h else { return }
     for kind in ["eventlog", "snapshot"] {
-        let from = "s3://${text_at(aws.boot, "state")}/$kind/$app/$stage/"
-        let _ = run_ok("cleaning up $kind history", "aws", ["s3", "rm", "--recursive", "--only-show-errors", "--region", aws.aws_region.clone(), from], "", aws.env)?
+        AwsApi.remove_prefix(aws, text_at(aws.boot, "state"), "$kind/$app/$stage/") catch { e => fail e.to_fail() }
     }
 }
 
 // Passphrase and secrets
 
 pub fn Home.passphrase(h: Home, app: str, stage: str) -> Option<str>
-    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Fail }
+    needs { AwsApi, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Fail }
 {
     match h {
         .Local { .. } => {
@@ -116,7 +111,7 @@ pub fn Home.passphrase(h: Home, app: str, stage: str) -> Option<str>
 }
 
 pub fn Home.ensure_passphrase(h: Home, app: str, stage: str, preset: str) -> str
-    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Fail }
+    needs { AwsApi, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Fail }
 {
     if h.passphrase(app, stage)? is .Some(found) { return found }
     let made = if preset.is_empty() { std.enc.base64_str(random_bytes(32)?, .Standard) } else { preset.clone() }
@@ -129,7 +124,7 @@ pub fn Home.ensure_passphrase(h: Home, app: str, stage: str, preset: str) -> str
             input.push("Value", str_value(made))
             input.push("Description", str_value("DO NOT DELETE STATE WILL BECOME UNRECOVERABLE"))
             input.push("Overwrite", .Bool(false))
-            let _ = aws.call_with(["ssm", "put-parameter"], "--cli-input-json", "file://", input.finish().encode()) catch { e => fail e.to_fail() }
+            let _ = aws.call_with(["ssm", "put-parameter"], "--cli-input-json", input.finish().encode()) catch { e => fail e.to_fail() }
         }
     }
     made
@@ -156,7 +151,7 @@ pub fn unseal(passphrase: str, sealed: [u8]) -> Vec<u8> fails { Fail } {
 
 /// The secrets of `stage` as a JSON object of strings; empty when none were ever set.
 pub fn Home.secrets(h: Home, app: str, stage: str) -> std.json.Value
-    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Fail }
+    needs { AwsApi, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Fail }
 {
     let sealed = h.read("secret", app, stage)? ?? return std.json.object().finish()
     let passphrase = h.passphrase(app, stage)? ?? ""
@@ -164,7 +159,7 @@ pub fn Home.secrets(h: Home, app: str, stage: str) -> std.json.Value
 }
 
 pub fn Home.put_secrets(h: Home, app: str, stage: str, secrets: std.json.Value, preset: str)
-    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Fail }
+    needs { AwsApi, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Fail }
 {
     let passphrase = h.ensure_passphrase(app, stage, preset)?
     let sealed = seal(passphrase, random_bytes(NONCE)?, secrets.encode())?
@@ -187,7 +182,7 @@ pub const LOCKED: str = "A concurrent update was detected on the app. Run `ssb u
 
 /// Takes the stage lock. Creation is conditional, so two updates can't both win.
 pub fn Home.lock(h: Home, app: str, stage: str, command: str, run_id: str) -> Update
-    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Fail }
+    needs { AwsApi, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Fail }
 {
     let update = Update { id: descending_id()?, command: command.clone(), started: now_text(), run_id: run_id.clone() }
     let data = std.json.object()
@@ -203,7 +198,7 @@ pub fn Home.lock(h: Home, app: str, stage: str, command: str, run_id: str) -> Up
             let args = put_args(aws, state_key("lock", app, stage))
             args.push("--if-none-match")
             args.push("*")
-            let _ = aws.call_with(args, "--body", "", body) catch {
+            let _ = aws.call_with(args, "--body", body) catch {
                 e => {
                     if e.code == "PreconditionFailed" || e.code == "ConditionalRequestConflict" { fail Fail { message: LOCKED } }
                     fail e.to_fail()
@@ -211,7 +206,12 @@ pub fn Home.lock(h: Home, app: str, stage: str, command: str, run_id: str) -> Up
             }
         }
     }
-    h.put_update(app, stage, update, "", [])?
+    let recorded = try h.put_update(app, stage, update, "", [])
+    if recorded is .Err(e) {
+        // Nothing runs under this lock, so don't leave it for the user to clear.
+        h.remove("lock", app, stage) ?? ()
+        fail e
+    }
     update
 }
 
@@ -229,7 +229,7 @@ priv fn lock_file(path: str, body: str) needs { std.sys.Fs } fails { Fail } {
 
 /// Records an update; `completed` is empty while it runs.
 pub fn Home.put_update(h: Home, app: str, stage: str, u: Update, completed: str, problems: Vec<Problem>)
-    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Fail }
+    needs { AwsApi, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Fail }
 {
     let out = std.json.object()
     out.push("id", str_value(u.id))
@@ -252,7 +252,7 @@ pub fn Home.put_update(h: Home, app: str, stage: str, u: Update, completed: str,
 
 /// Deletes a lock left by an interrupted update and closes that update's record.
 pub fn Home.force_unlock(h: Home, app: str, stage: str) -> bool
-    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Fail }
+    needs { AwsApi, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Fail }
 {
     let bytes = h.read("lock", app, stage)? ?? return false
     let held = parse_json(std.text.from_utf8_lossy(bytes), "the lock file") ?? .Null

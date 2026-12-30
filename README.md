@@ -35,13 +35,13 @@ Without `--stage`, it uses `SST_STAGE`, then `.sst/stage`, then your user name.
 |---|---|
 | State home | `aws`, `local` |
 | Functions | Node.js, or a prebuilt `bundle` |
-| Components | Those needing only Pulumi providers, function builds and build commands |
+| Components | Those needing Pulumi providers, function builds, build commands or SST's AWS helpers, such as `StaticSite` and `Router` |
 
 Not supported yet; each stops with an error:
 
 - `sst dev`, and the `cloudflare` home
 - Python, Go and Rust functions
-- Components that call SST's own cloud helpers, such as static and SSR sites, `Router` and `Vector`
+- Cloudflare Workers, and DNS records on Cloudflare or Vercel
 - `providers.aws.assumeRoles`; use a profile that assumes the role
 - `catalog:` versions in `nodejs.install`
 
@@ -53,7 +53,18 @@ It doesn't generate Python or Ruby types.
 - If the final state can't be saved, the stage stays locked and the state file is kept. `sst` deletes it and unlocks.
 - The component server listens on `127.0.0.1` and refuses requests a web page could send. `sst` listens on every interface.
 - AWS is called through the `aws` CLI, so credentials don't pass through Blood's TLS.
+- Files with a cache header are uploaded only when they change. `sst` uploads them on every update that touches the site's files.
+- Router and key-value updates give up after 100 conflicts with other deploys. `sst` retries forever.
+- Shared buckets are created only when AWS confirms the account has no SST bootstrap, not when the check fails.
+
+`StaticSite` and `Router` are tested on AWS. Server-rendered sites, `Vector`, hosted zone lookups and the RDS role lookup use ported code that has not run against AWS yet.
 
 ## Develop
 
-`blood test` runs the tests. `src/engine.blood` drives Pulumi, `src/rpc.blood` answers the components, `src/home.blood` stores state, `src/project.blood` loads the app, and `js/build.mjs` runs esbuild; re-run `scripts/setup.sh` after changing it.
+`blood test` runs the tests. `src/engine.blood` drives Pulumi, `src/rpc.blood` answers the components, `src/resources.blood` holds the AWS helpers, `src/aws.blood` calls the `aws` CLI, `src/home.blood` stores state, `src/project.blood` loads the app, and `js/build.mjs` runs esbuild; re-run `scripts/setup.sh` after changing it.
+
+All AWS calls go through the `AwsApi` service. Tests provide `AwsApi.Fake` from `src/aws_tests.blood`, an in-memory AWS that can fail any call (`FakeAws.fail_on`) or let another deploy write at a chosen moment (`FakeAws.rival`).
+
+## License
+
+Parts are ported from SST, which is MIT licensed; see `THIRD_PARTY_NOTICES`.

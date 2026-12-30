@@ -370,7 +370,7 @@ pub fn pretty(v: std.json.Value) -> str { std.json.format_pretty(v.encode()) ?? 
 
 /// Loads the app for a command: config, components, providers, credentials and state home.
 pub fn open_session(env: Vec<str>, cwd: str, config_flag: str, stage_flag: str) -> Session
-    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Fail }
+    needs { AwsApi, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Fail }
 {
     let path = if config_flag.is_empty() { find_config(cwd)? } else { std.path.normalize(std.path.join(cwd, config_flag)) }
     if !exists(path) { fail Fail { message: "Could not find $path" } }

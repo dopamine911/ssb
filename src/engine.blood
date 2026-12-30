@@ -208,7 +208,7 @@ export default result;
 
 /// Runs a stack command from lock to unlock.
 pub fn run_stack(s: Session, input: RunInput, mut ui: Ui) -> Report
-    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks }
+    needs { AwsApi, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks }
     fails { Fail }
 {
     let p = s.project.clone()
@@ -235,7 +235,7 @@ pub fn run_stack(s: Session, input: RunInput, mut ui: Ui) -> Report
 }
 
 priv fn run_locked(s: Session, input: RunInput, update: Update, signals: std.sys.SignalWatcher, mut ui: Ui, mut keep_lock: bool) -> Report
-    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks }
+    needs { AwsApi, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks }
     fails { Fail }
 {
     let p = s.project.clone()
@@ -306,7 +306,7 @@ priv fn run_locked(s: Session, input: RunInput, update: Update, signals: std.sys
 }
 
 priv fn save_final(s: Session, w: Workdir, update: Update, problems: Vec<Problem>)
-    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Fail }
+    needs { AwsApi, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Fail }
 {
     let p = s.project.clone()
     let state = read_text(w.state)?
@@ -327,7 +327,7 @@ pub struct Outcome {
 
 /// Runs Pulumi beside the RPC server its program calls back into.
 priv fn with_rpc(s: Session, w: Workdir, args: Vec<str>, input: RunInput, update: Update, signals: std.sys.SignalWatcher, mut ui: Ui) -> Outcome
-    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks }
+    needs { AwsApi, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks }
     fails { Fail }
 {
     let p = s.project.clone()
@@ -373,7 +373,7 @@ const REREAD_EVERY_NS: u64 = 5_000_000_000
 /// Starts Pulumi and follows its event log until it exits. Once Pulumi has started this never
 /// fails: whatever happens, its state still has to be saved.
 priv fn drive(s: Session, w: Workdir, args: Vec<str>, input: RunInput, update: Update, port: std.sync.Atomic<u32>, signals: std.sys.SignalWatcher, mut ui: Ui) -> Outcome
-    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Signals }
+    needs { AwsApi, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Signals }
     fails { Fail }
 {
     while port.load(.Acquire) == 0 { sleep_ms(1) }
@@ -463,7 +463,7 @@ priv fn Tail.read(mut t: Tail) -> Vec<str> needs { std.sys.Fs } {
 
 /// Uploads the state while Pulumi runs, so a crash loses little. Returns the hash last uploaded.
 priv fn push_partial(s: Session, w: Workdir, pushed: u64) -> u64
-    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random }
+    needs { AwsApi, std.sys.Fs, std.sys.Clock, std.sys.Random }
 {
     let state = read_text(w.state) ?? return pushed
     // Pulumi may be halfway through writing it.

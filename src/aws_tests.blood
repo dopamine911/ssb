@@ -1,0 +1,400 @@
+/// An in-memory AWS, and what ssb does when AWS fails or another deploy gets in the way.
+namespace ssb
+
+const FOREVER: u64 = 1_000_000
+
+struct Entry { name: str, bytes: Vec<u8> }
+
+/// What happens to calls of `op` (`*` for all) after the first `skip`.
+struct Rule {
+    op: str
+    skip: u64
+    times: u64
+    error: AwsError
+    /// A key another deploy writes just before the call, instead of failing it.
+    rival: Option<(str, str)>
+}
+
+struct World {
+    objects: Vec<Entry>
+    params: Vec<Entry>
+    keys: Vec<Entry>
+    /// The key-value store's version, which every write changes.
+    version: u64
+    rules: Vec<Rule>
+    log: Vec<str>
+    /// Objects S3 refuses to delete.
+    stuck: Vec<str>
+}
+
+/// Sets up and inspects the AWS of `AwsApi.Fake`.
+shareable service FakeAws {
+    fn fail_on(op: str, skip: u64, times: u64, code: str, message: str)
+    /// Another deploy writes this key once `skip` more calls were made, before the one after them.
+    fn rival(skip: u64, key: str, value: str)
+    fn put_key(key: str, value: str)
+    fn put_param(name: str, value: str)
+    fn put_object(path: str, text: str)
+    fn stick(key: str)
+    fn key(name: str) -> str
+    fn key_count() -> u64
+    fn has_object(path: str) -> bool
+    fn log() -> Vec<str>
+    fn count(op: str) -> u64
+}
+
+priv fn new_world() -> std.sync.Mutex<World> {
+    std.sync.Mutex.new(World { objects: [], params: [], keys: [], version: 1, rules: [], log: [], stuck: [] })
+}
+
+priv fn find(list: Vec<Entry>, name: str) -> Option<Vec<u8>> {
+    for e in list { if e.name == name { return .Some(e.bytes.clone()) } }
+    .None
+}
+
+priv fn without(list: Vec<Entry>, name: str) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    for e in list { if e.name != name { out.push(e.clone()) } }
+    out
+}
+
+priv fn with(list: Vec<Entry>, name: str, bytes: [u8]) -> Vec<Entry> {
+    let out = without(list, name)
+    out.push(Entry { name: name.clone(), bytes: bytes.to_vec() })
+    out
+}
+
+/// The value after a CLI option.
+priv fn option(args: Vec<str>, name: str) -> str {
+    for i in 1..args.len() { if args[i - 1] == name { return args[i].clone() } }
+    ""
+}
+
+/// Logs a call and applies the first rules that match it.
+priv fn enter(mut w: World, op: str, detail: str) fails { AwsError } {
+    w.log.push("$op $detail".trim().clone())
+    for i in 0..w.rules.len() {
+        if w.rules[i].times == 0 || (w.rules[i].op != op && w.rules[i].op != "*") { continue }
+        if w.rules[i].skip > 0 {
+            w.rules[i].skip -= 1
+            continue
+        }
+        w.rules[i].times -= 1
+        match w.rules[i].rival.clone() {
+            .Some(pair) => {
+                w.keys = with(w.keys, pair.0, pair.1)
+                w.version += 1
+            }
+            .None => fail w.rules[i].error.clone()
+        }
+    }
+}
+
+priv fn fake_get(mut w: World, bucket: str, key: str) -> Vec<u8> fails { AwsError } {
+    enter(mut w, "s3api get-object", key)?
+    find(w.objects, "$bucket/$key") ?? fail AwsError { code: "NoSuchKey", message: "no $key" }
+}
+
+priv fn fake_upload(mut w: World, bucket: str, files: Vec<Upload>) fails { AwsError } {
+    let names: Vec<str> = []
+    for f in files { names.push(f.key.clone()) }
+    enter(mut w, "s3 cp", std.text.join(names, "+"))?
+    for f in files { w.objects = with(w.objects, "$bucket/${f.key}", f.source) }
+}
+
+priv fn fake_remove(mut w: World, bucket: str, prefix: str) fails { AwsError } {
+    enter(mut w, "s3 rm", prefix)?
+    let left: Vec<Entry> = []
+    for e in w.objects { if !e.name.starts_with("$bucket/$prefix") { left.push(e.clone()) } }
+    w.objects = left
+}
+
+priv fn fake_call(mut w: World, args: Vec<str>, input: Option<AwsInput>) -> std.json.Value fails { AwsError } {
+    let op = "${args[0]} ${args[1]}"
+    enter(mut w, op, "")?
+    let raw: Vec<u8> = match input {
+        .Some(given) => given.body.clone()
+        .None => []
+    }
+    let body = std.json.Value.parse(std.text.from_utf8_lossy(raw)) ?? .Null
+    match op {
+        "s3api put-object" => {
+            let path = "${option(args, "--bucket")}/${option(args, "--key")}"
+            if option(args, "--if-none-match") == "*" && find(w.objects, path) is .Some(_) {
+                fail AwsError { code: "PreconditionFailed", message: "exists" }
+            }
+            w.objects = with(w.objects, path, raw)
+            .Null
+        }
+        "s3api delete-object" => {
+            w.objects = without(w.objects, "${option(args, "--bucket")}/${option(args, "--key")}")
+            .Null
+        }
+        "s3api delete-objects" => {
+            for o in items_of(at(body, "Objects")) {
+                let key = text_at(o, "Key")
+                if w.stuck.contains(key) {
+                    return json("{\"Errors\":[{\"Key\":\"$key\",\"Code\":\"AccessDenied\",\"Message\":\"Access Denied\"}]}")
+                }
+                w.objects = without(w.objects, "${option(args, "--bucket")}/$key")
+            }
+            .Null
+        }
+        "ssm get-parameter" => {
+            let found = find(w.params, option(args, "--name")) ?? fail AwsError { code: "ParameterNotFound", message: "no parameter" }
+            with_key(.Null, "Parameter", with_key(.Null, "Value", str_value(std.text.from_utf8_lossy(found))))
+        }
+        "ssm put-parameter" => {
+            let name = if body.is_null() { option(args, "--name") } else { text_at(body, "Name") }
+            let value = if body.is_null() { option(args, "--value") } else { text_at(body, "Value") }
+            if !args.contains("--overwrite") && find(w.params, name) is .Some(_) {
+                fail AwsError { code: "ParameterAlreadyExists", message: "exists" }
+            }
+            w.params = with(w.params, name, value)
+            .Null
+        }
+        "cloudfront-keyvaluestore describe-key-value-store" => json("{\"ETag\":\"v${w.version}\"}")
+        "cloudfront-keyvaluestore get-key" => {
+            let found = find(w.keys, option(args, "--key")) ?? fail AwsError { code: "ResourceNotFoundException", message: "no key" }
+            with_key(.Null, "Value", str_value(std.text.from_utf8_lossy(found)))
+        }
+        "cloudfront-keyvaluestore list-keys" => {
+            let items: Vec<std.json.Value> = []
+            for e in w.keys { items.push(with_key(.Null, "Key", str_value(e.name))) }
+            with_key(.Null, "Items", list_of(move items))
+        }
+        "cloudfront-keyvaluestore update-keys" => {
+            if text_at(body, "IfMatch") != "v${w.version}" { fail AwsError { code: "ValidationException", message: "Pre-Condition failed" } }
+            let puts = items_of(at(body, "Puts"))
+            let deletes = items_of(at(body, "Deletes"))
+            if puts.len() + deletes.len() > 50 { fail AwsError { code: "ValidationException", message: "too many keys" } }
+            for p in puts { w.keys = with(w.keys, text_at(p, "Key"), text_at(p, "Value")) }
+            for d in deletes { w.keys = without(w.keys, text_at(d, "Key")) }
+            w.version += 1
+            json("{\"ETag\":\"v${w.version}\"}")
+        }
+        "ecr create-repository" => json(r#"{"repository":{"registryId":"1","repositoryUri":"made"}}"#)
+        "ecr describe-repositories" => json(r#"{"repositories":[{"registryId":"1","repositoryUri":"found"}]}"#)
+        "s3api create-bucket" | "s3api put-bucket-versioning" | "s3api put-bucket-policy" => .Null
+        _ => fail AwsError { code: "", message: "AwsApi.Fake has no answer for $op" }
+    }
+}
+
+layer AwsApi.Fake: AwsApi, FakeAws {
+    let world: std.sync.Mutex<World> = new_world()
+
+    fn call(_aws: Aws, args: Vec<str>, input: Option<AwsInput>) -> std.json.Value fails { AwsError } {
+        world.with { mut w => fake_call(mut w, args, input)? }
+    }
+    fn get_object(_aws: Aws, bucket: str, key: str) -> Vec<u8> fails { AwsError } { world.with { mut w => fake_get(mut w, bucket, key)? } }
+    fn upload(_aws: Aws, bucket: str, files: Vec<Upload>, _content_type: str, _cache_control: str) fails { AwsError } {
+        world.with { mut w => fake_upload(mut w, bucket, files)? }
+    }
+    fn remove_prefix(_aws: Aws, bucket: str, prefix: str) fails { AwsError } { world.with { mut w => fake_remove(mut w, bucket, prefix)? } }
+    fn configured_region(_env: Vec<str>) -> str fails { AwsError } { "" }
+    fn credentials(_aws: Aws) -> std.json.Value fails { AwsError } { .Null }
+
+    fn fail_on(op: str, skip: u64, times: u64, code: str, message: str) {
+        let rule = Rule { op: op.clone(), skip, times, error: AwsError { code: code.clone(), message: message.clone() }, rival: .None }
+        world.with { mut w => w.rules.push(rule.clone()) }
+    }
+    fn rival(skip: u64, key: str, value: str) {
+        let rule = Rule { op: "*", skip, times: 1, error: AwsError { code: "", message: "" }, rival: .Some((key.clone(), value.clone())) }
+        world.with { mut w => w.rules.push(rule.clone()) }
+    }
+    fn put_key(key: str, value: str) { world.with { mut w => w.keys = with(w.keys, key, value) } }
+    fn put_param(name: str, value: str) { world.with { mut w => w.params = with(w.params, name, value) } }
+    fn put_object(path: str, text: str) { world.with { mut w => w.objects = with(w.objects, path, text) } }
+    fn stick(key: str) { world.with { mut w => w.stuck.push(key.clone()) } }
+    fn key(name: str) -> str { world.with { mut w => std.text.from_utf8_lossy(find(w.keys, name) ?? []) } }
+    fn key_count() -> u64 { world.with { mut w => w.keys.len() } }
+    fn has_object(path: str) -> bool { world.with { mut w => find(w.objects, path) is .Some(_) } }
+    fn log() -> Vec<str> { world.with { mut w => w.log.clone() } }
+    fn count(op: str) -> u64 {
+        world.with { mut w =>
+            let n: u64 = 0
+            for line in w.log { if line.starts_with(op) { n += 1 } }
+            n
+        }
+    }
+}
+
+priv fn client() -> Aws { Aws { env: [], aws_region: "us-east-1", scratch: "/tmp/ssb", boot: json(r#"{"state":"st","asset":"as"}"#) } }
+
+priv fn context() -> RpcContext {
+    RpcContext { root: "/app", work: "/app/.sst", data: "/data", env: [], aws: .Some(client()), function_builds: 1, commands: 1 }
+}
+
+/// The CLI's words when an SSO session runs out; AWS itself never answers.
+priv fn expire_login() needs { FakeAws } {
+    FakeAws.fail_on("*", 0, FOREVER, "", "Error when retrieving token from sso: Token has expired and refresh failed")
+}
+
+const UPDATE: str = "cloudfront-keyvaluestore update-keys"
+
+test "two deploys that change the routes at once keep each other's routes" {
+    provide { AwsApi.Fake, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        FakeAws.put_key("ns:routes", "[\"old\"]")
+        // Right after the version and the list were read, whatever ssb does next.
+        FakeAws.rival(2, "ns:routes", "[\"old\",\"theirs\"]")
+        let route = json(r#"{"store":"s","namespace":"ns","key":"routes","entry":"ours"}"#)
+        let _ = aws_resource(context(), "Resource.Aws.KvRoutesUpdate.Create", route)?
+        assert FakeAws.key("ns:routes") == "[\"old\",\"theirs\",\"ours\"]"
+        FakeAws.rival(2, "ns:routes", "[\"old\",\"theirs\",\"ours\",\"late\"]")
+        let _ = aws_resource(context(), "Resource.Aws.KvRoutesUpdate.Delete", with_key(.Null, "outs", route))?
+        assert FakeAws.key("ns:routes") == "[\"old\",\"theirs\",\"late\"]"
+    }
+}
+
+test "a store that never settles fails the deploy instead of hanging it" {
+    provide { AwsApi.Fake, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        FakeAws.fail_on(UPDATE, 0, FOREVER, "ValidationException", "Pre-Condition failed")
+        let route = json(r#"{"store":"s","namespace":"ns","key":"routes","entry":"ours"}"#)
+        assert (try aws_resource(context(), "Resource.Aws.KvRoutesUpdate.Create", route)) is .Err(_)
+        assert FakeAws.count(UPDATE) == KV_TRIES
+        let entries = json(r#"{"store":"s","namespace":"ns","entries":{"a":"1"}}"#)
+        assert (try aws_resource(context(), "Resource.Aws.KvKeys.Create", entries)) is .Err(_)
+        assert FakeAws.count(UPDATE) == 2 * KV_TRIES
+    }
+}
+
+test "a damaged route list is never overwritten" {
+    provide { AwsApi.Fake, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let route = json(r#"{"store":"s","namespace":"ns","key":"routes","entry":"ours"}"#)
+        for damaged in ["{\"parts\":2}", "not json", "{}"] {
+            FakeAws.put_key("ns:routes", damaged)
+            assert (try aws_resource(context(), "Resource.Aws.KvRoutesUpdate.Create", route)) is .Err(_)
+            assert FakeAws.key("ns:routes") == damaged
+        }
+        assert FakeAws.count(UPDATE) == 0
+    }
+}
+
+test "removal finishes when the store is already gone, and creation does not" {
+    provide { AwsApi.Fake, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        FakeAws.fail_on("*", 0, FOREVER, "ResourceNotFoundException", "no store")
+        let v = json(r#"{"store":"s","namespace":"ns","key":"routes","entry":"ours","entries":{"a":"1"}}"#)
+        for kind in ["KvRoutesUpdate", "KvKeys"] {
+            assert (try aws_resource(context(), "Resource.Aws.$kind.Delete", with_key(.Null, "outs", v))) is .Ok(_)
+            assert (try aws_resource(context(), "Resource.Aws.$kind.Create", v)) is .Err(_)
+        }
+    }
+}
+
+test "a site's entries fit AWS's batches, and removing it spares the other sites" {
+    provide { AwsApi.Fake, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        FakeAws.put_key("other:index", "s3")
+        let entries: std.json.Value = .Null
+        for i in 0..120 { entries = with_key(entries, "k$i", str_value("s3")) }
+        let site = with_key(json(r#"{"store":"s","namespace":"ns","purge":true}"#), "entries", entries)
+        let _ = aws_resource(context(), "Resource.Aws.KvKeys.Create", site)?
+        assert FakeAws.key_count() == 121 && FakeAws.count(UPDATE) == 3
+        let smaller = with_key(site, "entries", json(r#"{"k0":"s3","new":"s3"}"#))
+        let _ = aws_resource(context(), "Resource.Aws.KvKeys.Update", with_key(with_key(.Null, "news", smaller), "olds", site))?
+        assert FakeAws.key_count() == 3 && FakeAws.key("ns:new") == "s3"
+        let _ = aws_resource(context(), "Resource.Aws.KvKeys.Delete", with_key(.Null, "outs", smaller))?
+        assert FakeAws.key_count() == 1 && FakeAws.key("other:index") == "s3"
+    }
+}
+
+test "a page is not published when its assets failed to upload" {
+    provide { AwsApi.Fake, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let site = json(r#"{"bucketName":"b","files":[{"key":"index.html","contentType":"text/html"},{"key":"a.js","contentType":"js"}]}"#)
+        FakeAws.fail_on("s3 cp", 0, 1, "SlowDown", "slow down")
+        assert (try aws_resource(context(), "Resource.Aws.BucketFiles.Create", site)) is .Err(_)
+        assert !FakeAws.has_object("b/index.html")
+        let _ = aws_resource(context(), "Resource.Aws.BucketFiles.Create", site)?
+        assert FakeAws.log() == ["s3 cp a.js", "s3 cp a.js", "s3 cp index.html"]
+    }
+}
+
+test "an object S3 refuses to delete fails the removal" {
+    provide { AwsApi.Fake, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        FakeAws.stick("b.js")
+        let outs = json(r#"{"outs":{"bucketName":"b","files":[{"key":"a.js"},{"key":"b.js"}]}}"#)
+        assert (try aws_resource(context(), "Resource.Aws.BucketFiles.Delete", outs)) is .Err(e) && e.message.contains("b.js")
+    }
+}
+
+test "an expired login is never mistaken for a new stage" {
+    provide { AwsApi.Fake, std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let home = Home.Remote(client())
+        assert home.read("app", "shop", "dev")? is .None
+        assert home.passphrase("shop", "dev")? is .None
+        expire_login()
+        assert (try home.read("app", "shop", "dev")) is .Err(_)
+        assert (try home.secrets("shop", "dev")) is .Err(_)
+        // A second passphrase would make the existing secrets unreadable.
+        assert (try home.ensure_passphrase("shop", "dev", "")) is .Err(_)
+        assert FakeAws.count("ssm put-parameter") == 0
+    }
+}
+
+test "a stage in S3 is locked by one update at a time" {
+    provide { AwsApi.Fake, std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let home = Home.Remote(client())
+        let _ = home.lock("shop", "dev", "deploy", "")?
+        assert (try home.lock("shop", "dev", "deploy", "")) is .Err(e) && e.message == LOCKED
+        assert FakeAws.has_object("st/lock/shop/dev.json")
+        assert home.force_unlock("shop", "dev")?
+        let _ = home.lock("shop", "dev", "deploy", "")?
+    }
+}
+
+test "a deploy that cannot start leaves no lock behind" {
+    provide { AwsApi.Fake, std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let home = Home.Remote(client())
+        // The lock is written, then the update's record is not.
+        FakeAws.fail_on("s3api put-object", 1, 1, "SlowDown", "slow down")
+        assert (try home.lock("shop", "dev", "deploy", "")) is .Err(e) && e.message.contains("slow down")
+        assert !FakeAws.has_object("st/lock/shop/dev.json")
+        let _ = home.lock("shop", "dev", "deploy", "")?
+    }
+}
+
+test "a login that expires during a deploy keeps the unsaved state on disk" {
+    provide { AwsApi.Fake, std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let project = Project { root: "/app", config: "/app/sst.config.ts", work: "/app/.sst", data: "", user: "", env: [], app: .Null, name: "shop", stage: "dev" }
+        let s = Session { project, home: .Remote(client()), aws: .Some(client()), component_env: [] }
+        let w = Workdir { path: "/w", state: "/w/state.json", events: "/w/events.json", stack: "", env: [] }
+        make_dirs("/w")?
+        write_text(w.state, "{\"new\":true}")?
+        FakeAws.put_object("st/app/shop/dev.json", "{\"old\":true}")
+        let update = s.home.lock("shop", "dev", "deploy", "")?
+        expire_login()
+        // While Pulumi runs, a failed upload only means trying again later.
+        assert push_partial(s, w, 7) == 7
+        assert (try save_final(s, w, update, [])) is .Err(e) && e.message.contains("Token has expired")
+        assert read_text(w.state)? == "{\"new\":true}"
+        assert FakeAws.has_object("st/lock/shop/dev.json")
+    }
+}
+
+test "a region is bootstrapped once" {
+    provide { AwsApi.Fake, std.sys.Random.Fixed } {
+        FakeAws.fail_on("ecr create-repository", 0, 1, "RepositoryAlreadyExistsException", "exists")
+        let first = client().bootstrap("eu-west-1")?
+        assert text_at(first, "assetEcrUrl") == "found" && text_at(first, "state").starts_with("sst-state-")
+        assert client().bootstrap("eu-west-1")?.encode() == first.encode()
+        assert FakeAws.count("s3api create-bucket") == 2
+    }
+}
+
+test "buckets are created only when AWS says there is no bootstrap" {
+    // The first lookup answers "not found"; the check for an early SST version is denied.
+    provide { AwsApi.Fake, std.sys.Random.Fixed } {
+        FakeAws.fail_on("ssm get-parameter", 1, 1, "AccessDeniedException", "denied")
+        assert (try client().bootstrap("us-east-1")) is .Err(_)
+        assert FakeAws.count("s3api create-bucket") == 0
+    }
+    provide { AwsApi.Fake, std.sys.Random.Fixed } {
+        expire_login()
+        assert (try client().bootstrap("us-east-1")) is .Err(_)
+        assert FakeAws.count("s3api create-bucket") == 0
+    }
+    provide { AwsApi.Fake, std.sys.Random.Fixed } {
+        FakeAws.put_param("/sst/bootstrap/asset", "old-bucket")
+        assert (try client().bootstrap("us-east-1")) is .Err(_)
+        assert FakeAws.count("s3api create-bucket") == 0
+    }
+}
