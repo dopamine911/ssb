@@ -1,5 +1,5 @@
 // esbuild for ssb. SST needs esbuild's plugin API, which only exists in JavaScript and Go.
-// usage: node build.mjs <spec.json>    prints one JSON line: { errors, files, externals }
+// usage: node build.mjs <spec.json>    prints one JSON line: { errors, files, inputs, externals }
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -173,12 +173,16 @@ function describe(error) {
   return at ? `${error.text} ${at.file}:${at.line}:${at.column}` : error.text;
 }
 
-const answer = { errors: [], files: [], externals: [] };
+const answer = { errors: [], files: [], inputs: [], externals: [] };
 try {
   const options =
     spec.kind === "program" ? programOptions() : await functionOptions();
   const result = await esbuild.build({ ...options, logLevel: "silent" });
   answer.files = Object.keys(result.metafile.outputs).map((f) => path.resolve(f));
+  // The user's own files: not packages, and not SST's components in .sst.
+  answer.inputs = Object.keys(result.metafile.inputs)
+    .map((f) => path.resolve(f))
+    .filter((f) => !/[\\/](node_modules|\.sst)[\\/]/.test(f) && fs.existsSync(f));
   const externals = new Set();
   for (const input of Object.values(result.metafile.inputs))
     for (const item of input.imports)

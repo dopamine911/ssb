@@ -1,5 +1,5 @@
 // Applies ssb's fixes to SST's components: node patch-platform.mjs <platform dir> <revision>
-// Raise the revision here, in setup.sh and in project.blood whenever a fix changes.
+// Raise the revision in setup.sh and project.blood whenever a fix or build.mjs changes.
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 

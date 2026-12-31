@@ -176,6 +176,29 @@ priv fn fake_call(mut w: World, args: Vec<str>, input: Option<AwsInput>) -> std.
         "ecr create-repository" => json(r#"{"repository":{"registryId":"1","repositoryUri":"made"}}"#)
         "ecr describe-repositories" => json(r#"{"repositories":[{"registryId":"1","repositoryUri":"found"}]}"#)
         "s3api create-bucket" | "s3api put-bucket-versioning" | "s3api put-bucket-policy" => .Null
+        "appsync list-apis" => {
+            // Like AWS, without the addresses.
+            let other = "{\"name\":\"other\",\"apiId\":\"x\"}"
+            match find(w.objects, "appsync/api") {
+                .Some(_) => json("{\"apis\":[$other,{\"name\":\"sst\",\"apiId\":\"a1\"}]}")
+                .None => json("{\"apis\":[$other]}")
+            }
+        }
+        "appsync get-api" => {
+            if option(args, "--api-id") != "a1" { fail AwsError { code: "NotFoundException", message: "no such API" } }
+            let api = find(w.objects, "appsync/api") ?? fail AwsError { code: "NotFoundException", message: "no such API" }
+            json("{\"api\":${std.text.from_utf8_lossy(api)}}")
+        }
+        "appsync create-api" => {
+            let api = "{\"name\":\"${option(args, "--name")}\",\"apiId\":\"a1\",\"dns\":{\"HTTP\":\"h\",\"REALTIME\":\"r\"}}"
+            w.objects = with(w.objects, "appsync/api", api)
+            json("{\"api\":$api}")
+        }
+        "appsync create-channel-namespace" => {
+            if find(w.objects, "appsync/namespace") is .Some(_) { fail AwsError { code: "ConflictException", message: "exists" } }
+            w.objects = with(w.objects, "appsync/namespace", option(args, "--api-id"))
+            .Null
+        }
         _ => fail AwsError { code: "", message: "AwsApi.Fake has no answer for $op" }
     }
 }
@@ -367,6 +390,36 @@ test "a login that expires during a deploy keeps the unsaved state on disk" {
         assert (try save_final(s, w, update, [])) is .Err(e) && e.message.contains("Token has expired")
         assert read_text(w.state)? == "{\"new\":true}"
         assert FakeAws.has_object("st/lock/shop/dev.json")
+    }
+}
+
+test "the shared events API is created only on request, and only once" {
+    provide { AwsApi.Fake } {
+        assert (try events_api(client())) is .Err(e) && e.message.contains("--create-events-api")
+        assert FakeAws.count("appsync create-api") == 0
+        create_events_api(client())?
+        assert events_api(client())? == json(r#"{"http":"h","realtime":"r"}"#)
+        create_events_api(client())?
+        assert FakeAws.count("appsync create-api") == 1
+    }
+}
+
+test "an events API left half made is finished by the next try" {
+    provide { AwsApi.Fake } {
+        FakeAws.fail_on("appsync create-channel-namespace", 0, 1, "", "Token has expired and refresh failed")
+        assert (try create_events_api(client())) is .Err(_)
+        assert !FakeAws.has_object("appsync/namespace")
+        create_events_api(client())?
+        assert FakeAws.has_object("appsync/namespace") && FakeAws.count("appsync create-api") == 1
+    }
+}
+
+test "an expired login is not mistaken for a missing events API" {
+    provide { AwsApi.Fake } {
+        expire_login()
+        assert (try events_api(client())) is .Err(e) && !e.message.contains("--create-events-api")
+        assert (try create_events_api(client())) is .Err(_)
+        assert FakeAws.count("appsync create-api") == 0
     }
 }
 

@@ -11,6 +11,10 @@ pub struct Ui {
     started: Map<str, u64> = Map.new()
     /// Whether any resource was touched or compared.
     pub touched: bool = false
+    /// The files the config was built from, with their stamps from that moment, for `dev`.
+    pub watched: Vec<(str, str)> = []
+    /// Ctrl-C arrived while the command ran.
+    pub interrupted: bool = false
 }
 
 const HIDDEN_TYPES: [str; 3] = ["sst:sst:Version", "sst:sst:LinkRef", "pulumi:pulumi:Stack"]

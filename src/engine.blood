@@ -272,6 +272,7 @@ priv fn run_locked(s: Session, input: RunInput, update: Update, signals: std.sys
 
     let built = build_program(p, input, before.versions, outfile)?
     defer remove_files(built.files)
+    if input.dev { ui.watched = stamps(built.inputs) }
 
     let fallback = s.home.secrets(p.name, FALLBACK)?
     let own = s.home.secrets(p.name, p.stage)?
@@ -284,7 +285,10 @@ priv fn run_locked(s: Session, input: RunInput, update: Update, signals: std.sys
     let node_options = "${env_get(p.env, "NODE_OPTIONS")} --enable-source-maps --no-deprecation --no-warnings"
     env_set(mut w.env, "NODE_OPTIONS", node_options.trim())
 
-    if (std.sys.Signals.try_recv(signals) ?? .None) is .Some(_) { fail Fail { message: "Interrupted" } }
+    if (std.sys.Signals.try_recv(signals) ?? .None) is .Some(_) {
+        ui.interrupted = true
+        fail Fail { message: "Interrupted" }
+    }
     ui.header(p.name, p.stage)
     let outcome = with_rpc(s, w, args, input, update, signals, mut ui)?
 
@@ -415,6 +419,7 @@ priv fn drive(s: Session, w: Workdir, args: Vec<str>, input: RunInput, update: U
         if (std.sys.Signals.try_recv(signals) ?? .None) is .Some(_) {
             if !interrupted { say("\nInterrupting. Waiting for running operations to finish; press Ctrl-C again to stop them.") }
             interrupted = true
+            ui.interrupted = true
             std.sys.Process.kill(pid, SIGINT) ?? ()
         }
         let idle = std.sys.Clock.now() - last_push
