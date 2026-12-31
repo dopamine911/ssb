@@ -312,10 +312,27 @@ test "components without this version's fixes are replaced" {
         make_dirs("/app/.sst/platform")?
         write_text("/app/.sst/platform/version", SST_VERSION)?
         assert !has_fixes("/app/.sst/platform")?
-        write_text("/app/.sst/platform/ssb-revision", "0")?
-        assert !has_fixes("/app/.sst/platform")?
         write_text("/app/.sst/platform/ssb-revision", "1")?
+        assert !has_fixes("/app/.sst/platform")?
+        write_text("/app/.sst/platform/ssb-revision", PLATFORM_REVISION)?
         assert has_fixes("/app/.sst/platform")?
+    }
+}
+
+test "dev notices saved files, but not deleted or untouched ones" {
+    provide { std.sys.MemFs } {
+        make_dirs("/app")?
+        write_text("/app/a.ts", "one")?
+        write_text("/app/b.ts", "one")?
+        let seen = stamps(["/app/a.ts", "/app/b.ts", "/app/new.ts"])
+        assert changed_file(seen) is .None
+        remove_tree("/app/a.ts")?
+        assert changed_file(seen) is .None
+        write_text("/app/b.ts", "longer")?
+        assert changed_file(seen) == .Some("/app/b.ts")
+        assert changed_file(stamps(["/app/b.ts"])) is .None
+        write_text("/app/new.ts", "now here")?
+        assert changed_file(stamps(["/app/b.ts"])) is .None
     }
 }
 

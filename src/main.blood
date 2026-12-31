@@ -21,6 +21,11 @@ pub enum Command {
         @cli.Command(help: "Deploy resources like `sst dev` would")
         dev: bool,
     },
+    @cli.Command(help: "Deploy in dev mode, and again when the config changes")
+    Dev {
+        @cli.Command(help: "Create the AppSync events API dev mode needs, shared by the whole account")
+        create_events_api: bool,
+    },
     @cli.Command(help: "See what changes a deploy would make")
     Diff {
         @cli.Command(help: "Only compare these components, comma separated", default: "")
@@ -143,6 +148,9 @@ priv fn execute(parsed: Cli, color: bool)
     let env: Vec<str> = []
     for pair in std.sys.Env.vars() { env.push("${pair.0}=${pair.1}") }
     let cwd = std.sys.Fs.resolve(".") catch { e => fail io_fail("could not find the current directory", e) }
+    if parsed.command is .Dev { create_events_api } {
+        return run_dev(env, cwd, parsed.common.config, parsed.common.stage, create_events_api, color)?
+    }
     let s = open_session(env, cwd, parsed.common.config, parsed.common.stage)?
     let app = s.project.name.clone()
     let stage = s.project.stage.clone()
@@ -199,7 +207,7 @@ priv fn execute(parsed: Cli, color: bool)
         .Unlock => {
             if s.home.force_unlock(app, stage)? { success(color, "Unlocked the app state for: $app / $stage") } else { success(color, "$app / $stage is not locked") }
         }
-        .Version => {}
+        .Dev { .. } | .Version => {}
     }
 }
 

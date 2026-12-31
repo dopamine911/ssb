@@ -10,7 +10,7 @@ SST_VERSION=4.9.3
 SST_COMMIT=4e3f525776a7fe650385339aca1150045a214dc8
 PULUMI_VERSION=v3.215.0
 ESBUILD_VERSION=0.27.2
-PLATFORM_REVISION=1
+PLATFORM_REVISION=2
 
 here=$(cd "$(dirname "$0")/.." && pwd)
 data=${SSB_DATA:-${XDG_DATA_HOME:-$HOME/.local/share}/ssb}/$SST_VERSION
@@ -33,13 +33,13 @@ if [ ! -f "$data/platform/package.json" ]; then
   mv "$work/platform" "$data/platform"
 fi
 
-node "$here/js/patch-platform.mjs" "$data/platform" "$PLATFORM_REVISION"
-
 echo "Installing build tools..."
 mkdir -p "$data/tools"
 cp "$here/js/build.mjs" "$data/tools/build.mjs"
 [ -f "$data/tools/package.json" ] || echo '{"private":true}' > "$data/tools/package.json"
 npm install --prefix "$data/tools" --silent --no-audit --no-fund --save-exact "esbuild@$ESBUILD_VERSION"
+# After the tools: this writes the revision ssb checks, which covers both.
+node "$here/js/patch-platform.mjs" "$data/platform" "$PLATFORM_REVISION"
 
 if [ ! -x "$data/pulumi/pulumi" ]; then
   shared=${XDG_CONFIG_HOME:-$HOME/.config}/sst/bin

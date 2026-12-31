@@ -1,0 +1,133 @@
+/// `ssb dev`: deploys the stage in dev mode and again whenever the config changes.
+namespace ssb
+
+/// The name SST looks for, so both tools share one API per account and region.
+const EVENTS_API: str = "sst"
+const EVENTS_AUTH: str = "[{\"authType\":\"AWS_IAM\"},{\"authType\":\"API_KEY\"}]"
+
+priv fn find_events_api(aws: Aws) -> Option<std.json.Value> needs { AwsApi } fails { Fail } {
+    let answer = aws.call(["appsync", "list-apis"]) catch { e => fail e.to_fail() }
+    for api in items_of(at(answer, "apis")) {
+        if text_at(api, "name") == EVENTS_API { return .Some(api.clone()) }
+    }
+    .None
+}
+
+/// The addresses deployed functions use to reach this machine in dev mode.
+pub fn events_api(aws: Aws) -> std.json.Value needs { AwsApi } fails { Fail } {
+    let .Some(api) = find_events_api(aws)? else {
+        fail Fail { message: "Dev mode needs an AppSync events API named \"$EVENTS_API\", which this account doesn't have in ${aws.aws_region}. Every app in the account shares it. Run `ssb dev --create-events-api` to create it." }
+    }
+    // The list leaves the addresses out.
+    let full = aws.call(["appsync", "get-api", "--api-id", text_at(api, "apiId")]) catch { e => fail e.to_fail() }
+    let dns = at(at(full, "api"), "dns")
+    let http = text_at(dns, "HTTP")
+    let realtime = text_at(dns, "REALTIME")
+    if http.is_empty() || realtime.is_empty() { fail Fail { message: "The AppSync events API \"$EVENTS_API\" has no addresses yet. Try again in a minute." } }
+    let out = std.json.object()
+    out.push("http", str_value(http))
+    out.push("realtime", str_value(realtime))
+    out.finish()
+}
+
+/// Creates the events API, or finishes one whose creation was cut short.
+pub fn create_events_api(aws: Aws) needs { AwsApi } fails { Fail } {
+    let api = match find_events_api(aws)? {
+        .Some(found) => found
+        .None => {
+            let config = "{\"authProviders\":$EVENTS_AUTH,\"connectionAuthModes\":$EVENTS_AUTH,\"defaultPublishAuthModes\":$EVENTS_AUTH,\"defaultSubscribeAuthModes\":$EVENTS_AUTH}"
+            let made = aws.call(["appsync", "create-api", "--name", EVENTS_API, "--event-config", config]) catch { e => fail e.to_fail() }
+            at(made, "api")
+        }
+    }
+    let args: Vec<str> = ["appsync", "create-channel-namespace", "--api-id", text_at(api, "apiId"), "--name", EVENTS_API, "--publish-auth-modes", EVENTS_AUTH, "--subscribe-auth-modes", EVENTS_AUTH]
+    match try aws.call(args) {
+        .Ok(_) => {}
+        .Err(e) => if e.code != "ConflictException" { fail e.to_fail() }
+    }
+}
+
+/// Changes whenever a file is saved; `""` while it doesn't exist.
+priv fn stamp(path: str) -> str needs { std.sys.Fs } {
+    let info = std.sys.Fs.lstat(path) ?? return ""
+    "${info.modified.ns}:${info.len}"
+}
+
+/// Each file with its current stamp.
+pub fn stamps(files: Vec<str>) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let out: Vec<(str, str)> = []
+    for file in files { out.push((file.clone(), stamp(file))) }
+    out
+}
+
+/// The first file saved since its stamp was taken. A deleted file doesn't count: editors
+/// replace files by deleting them first.
+pub fn changed_file(seen: Vec<(str, str)>) -> Option<str> needs { std.sys.Fs } {
+    for pair in seen {
+        let now = stamp(pair.0)
+        if !now.is_empty() && now != pair.1 { return .Some(pair.0.clone()) }
+    }
+    .None
+}
+
+priv fn paths_of(seen: Vec<(str, str)>) -> Vec<str> {
+    let out: Vec<str> = []
+    for pair in seen { out.push(pair.0.clone()) }
+    out
+}
+
+const LOOK_EVERY_MS: i64 = 300
+
+/// Deploys, waits for a change and deploys again, until Ctrl-C.
+pub fn run_dev(env: Vec<str>, cwd: str, config: str, stage: str, create: bool, color: bool)
+    needs { AwsApi, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks }
+    fails { Fail }
+{
+    // Open the whole time, so Ctrl-C between two deploys is seen too.
+    let signals = std.sys.Signals.open([.Int, .Term]) catch { e => fail io_fail("could not watch for Ctrl-C", e) }
+    defer signals.close() ?? ()
+    let s = open_session(env, cwd, config, stage)?
+    if bool_at(s.project.app, "protect") {
+        fail Fail { message: "Cannot run dev on a protected stage. Use another stage, or remove the `protect` property from sst.config.ts." }
+    }
+    if s.aws is .Some(aws) {
+        if create { create_events_api(aws)? }
+        let _ = events_api(aws)?
+    }
+    let watched = stamps([s.project.config.clone()])
+    let ready = true
+    while true {
+        if ready {
+            let ui = Ui { color, command: "deploy" }
+            let result = try run_stack(s, RunInput { command: "deploy", target: [], exclude: [], dev: true }, mut ui)
+            if !ui.watched.is_empty() { watched = ui.watched.clone() }
+            if ui.interrupted { return }
+            if result is .Err(e) { complain(color, e.message) }
+        }
+        say("\n${paint(color, .Dim, "Waiting for changes to the config. Functions don't run locally yet. Press Ctrl-C to stop.")}")
+        while changed_file(watched) is .None {
+            if (std.sys.Signals.try_recv(signals) ?? .None) is .Some(_) {
+                say("Stopped. Run `ssb deploy` to replace the dev version of this stage.")
+                return
+            }
+            sleep_ms(LOOK_EVERY_MS)
+        }
+        // Editors can save in several steps.
+        sleep_ms(LOOK_EVERY_MS)
+        watched = stamps(paths_of(watched))
+        match try open_session(env, cwd, config, stage) {
+            .Ok(next) => {
+                s = next
+                ready = true
+            }
+            .Err(e) => {
+                complain(color, e.message)
+                ready = false
+            }
+        }
+    }
+}
+
+priv fn complain(color: bool, message: str) needs { std.sys.Stdio } {
+    if !message.is_empty() { std.sys.Stdio.eprintln("${paint(color, .Bad, "✕")}  $message") }
+}

@@ -39,7 +39,8 @@ Without `--stage`, it uses `SST_STAGE`, then `.sst/stage`, then your user name.
 
 Not supported yet; each stops with an error:
 
-- `sst dev`, and the `cloudflare` home
+- Running functions and site dev commands locally in `ssb dev`; see below
+- The `cloudflare` home
 - Cloudflare Workers, and DNS records on Cloudflare or Vercel
 - `providers.aws.assumeRoles`; use a profile that assumes the role
 - `catalog:` versions in `nodejs.install`
@@ -58,6 +59,14 @@ It doesn't generate Python or Ruby types.
 - A function's URL is created before its permissions. `sst` 4.9.3 creates them together, and AWS can refuse that with a 409.
 
 `StaticSite`, `Router` and `Nextjs` (Next.js 14.2) are tested on AWS. Other server-rendered sites, `Vector`, hosted zone lookups and the RDS role lookup use ported code that has not run against AWS yet.
+
+## Dev mode
+
+`ssb dev` deploys the stage in dev mode, then deploys again whenever `sst.config.ts` or a file it imports is saved. A failed deploy shows its error and keeps waiting. Ctrl-C stops it.
+
+**Functions don't answer yet.** Dev mode replaces their code with a stand-in that forwards requests to your machine, and `ssb` can't receive them yet. Run `ssb deploy` to put the real code back.
+
+Dev mode needs an AppSync events API that every app in the account and region shares. If there is none, `ssb dev` stops and asks you to run `ssb dev --create-events-api` once.
 
 ## Python
 
@@ -110,7 +119,7 @@ module.exports = {
 
 ## Develop
 
-`blood test` runs the tests. `src/engine.blood` drives Pulumi, `src/rpc.blood` answers the components, `src/resources.blood` holds the AWS helpers, `src/aws.blood` calls the `aws` CLI, `src/home.blood` stores state, `src/project.blood` loads the app, `js/build.mjs` runs esbuild, and `js/patch-platform.mjs` applies `ssb`'s fixes to SST's components; re-run `scripts/setup.sh` after changing either.
+`blood test` runs the tests. `src/engine.blood` drives Pulumi, `src/rpc.blood` answers the components, `src/resources.blood` holds the AWS helpers, `src/aws.blood` calls the `aws` CLI, `src/home.blood` stores state, `src/project.blood` loads the app, `src/dev.blood` runs dev mode, `js/build.mjs` runs esbuild, and `js/patch-platform.mjs` applies `ssb`'s fixes to SST's components; re-run `scripts/setup.sh` after changing either.
 
 All AWS calls go through the `AwsApi` service. Tests provide `AwsApi.Fake` from `src/aws_tests.blood`, an in-memory AWS that can fail any call (`FakeAws.fail_on`) or let another deploy write at a chosen moment (`FakeAws.rival`).
 

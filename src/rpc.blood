@@ -69,6 +69,9 @@ pub layer RpcWorker(ctx: RpcContext): http.WorkerHandler
             "Resource.Run.Update" => commands.with_permit(1) { try run_command(ctx, at(input, "news"), "{\"outs\":{}}") }
             // Held across the call, so two components can't both create a region's buckets.
             "Provider.Aws.Bootstrap" => regions.with { mut seen => try bootstrap_region(ctx, text_at(input, "region"), mut seen) }
+            "Provider.Aws.Appsync" => try events_answer(ctx)
+            // Functions register here to run on this machine, which ssb can't do yet.
+            "Runtime.AddTarget" => .Ok(.Bool(true))
             _ => try aws_resource(ctx, method, input)
         }
         let out = std.json.object()
@@ -103,6 +106,11 @@ priv fn bootstrap_region(ctx: RpcContext, wanted: str, mut seen: Map<str, str>) 
     let boot = aws.bootstrap(wanted)?
     seen.insert(wanted.clone(), boot.encode())
     boot
+}
+
+priv fn events_answer(ctx: RpcContext) -> std.json.Value needs { AwsApi } fails { Fail } {
+    let .Some(aws) = ctx.aws else { fail Fail { message: "aws provider not found" } }
+    events_api(aws)?
 }
 
 /// Runs a component's build command and shows its output.

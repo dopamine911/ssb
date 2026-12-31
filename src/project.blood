@@ -36,8 +36,8 @@ pub struct Session {
     pub component_env: Vec<str>
 }
 
-/// The revision of ssb's fixes to SST's components, as in scripts/setup.sh.
-const PLATFORM_REVISION: str = "1"
+/// The revision of ssb's fixes to SST's components and of js/build.mjs, as in scripts/setup.sh.
+const PLATFORM_REVISION: str = "2"
 
 /// Whether a copy of SST's components has the fixes this ssb expects. SST's own copies have none.
 pub fn has_fixes(platform: str) -> bool needs { std.sys.Fs } fails { Fail } {
@@ -121,6 +121,8 @@ priv fn load_dotenv(mut env: Vec<str>, path: str, wins: bool) needs { std.sys.Fs
 pub struct Built {
     pub errors: Vec<str>
     pub files: Vec<str>
+    /// The user's own files that went into the build.
+    pub inputs: Vec<str>
     pub externals: Vec<str>
 }
 
@@ -140,7 +142,7 @@ pub fn build_js(data: str, work: str, cwd: str, env: Vec<str>, spec: std.json.Va
     defer { std.sys.Fs.remove_tree(file) ?? () }
     let text = run_ok("esbuild", "node", ["--no-warnings", "$data/tools/build.mjs", file.clone()], cwd, env)?
     let answer = parse_json(text, "the esbuild helper's answer")?
-    Built { errors: text_items(at(answer, "errors")), files: text_items(at(answer, "files")), externals: text_items(at(answer, "externals")) }
+    Built { errors: text_items(at(answer, "errors")), files: text_items(at(answer, "files")), inputs: text_items(at(answer, "inputs")), externals: text_items(at(answer, "externals")) }
 }
 
 pub fn remove_files(files: Vec<str>) needs { std.sys.Fs } {
