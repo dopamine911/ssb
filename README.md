@@ -119,7 +119,7 @@ module.exports = {
 
 ## Develop
 
-`blood test` runs the tests. `src/engine.blood` drives Pulumi, `src/rpc.blood` answers the components, `src/resources.blood` holds the AWS helpers, `src/aws.blood` calls the `aws` CLI, `src/home.blood` stores state, `src/project.blood` loads the app, `src/dev.blood` runs dev mode, `src/events.blood` and `src/packets.blood` connect it to deployed functions, `js/build.mjs` runs esbuild, and `js/patch-platform.mjs` applies `ssb`'s fixes to SST's components; re-run `scripts/setup.sh` after changing either.
+`blood test` runs the tests. `src/engine.blood` drives Pulumi, `src/rpc.blood` answers the components, `src/resources.blood` holds the AWS helpers, `src/aws.blood` calls the `aws` CLI, `src/home.blood` stores state, `src/project.blood` loads the app, `src/dev.blood` runs dev mode, `src/events.blood` and `src/packets.blood` connect it to deployed functions, and `js/build.mjs` runs esbuild. `scripts/setup.sh` also applies `ssb`'s fix to SST's components. After changing that fix or `js/build.mjs`, raise the revision in `scripts/setup.sh` and `src/project.blood`, and run setup again.
 
 All AWS calls go through the `AwsApi` service. Tests provide `AwsApi.Fake` from `src/aws_tests.blood`, an in-memory AWS that can fail any call (`FakeAws.fail_on`) or let another deploy write at a chosen moment (`FakeAws.rival`).
 

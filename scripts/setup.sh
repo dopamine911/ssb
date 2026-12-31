@@ -38,8 +38,17 @@ mkdir -p "$data/tools"
 cp "$here/js/build.mjs" "$data/tools/build.mjs"
 [ -f "$data/tools/package.json" ] || echo '{"private":true}' > "$data/tools/package.json"
 npm install --prefix "$data/tools" --silent --no-audit --no-fund --save-exact "esbuild@$ESBUILD_VERSION"
-# After the tools: this writes the revision ssb checks, which covers both.
-node "$here/js/patch-platform.mjs" "$data/platform" "$PLATFORM_REVISION"
+# AWS refuses overlapping changes to one function, and creating its URL also adds a permission,
+# so the function's own permissions wait for the URL.
+component=$data/platform/src/components/aws/function.ts
+ordered='{ parent, dependsOn: [fnUrl] },'
+if ! grep -qF "$ordered" "$component"; then
+  sed "/new lambda\.Permission(/,/{ parent },/ s/{ parent },/$ordered/" "$component" > "$work/function.ts"
+  [ "$(grep -cF "$ordered" "$work/function.ts")" = 6 ] || { echo "SST's Function component doesn't look as expected; not changing it" >&2; exit 1; }
+  cp "$work/function.ts" "$component"
+fi
+# Last: ssb checks this revision, which covers the tools and the components.
+printf %s "$PLATFORM_REVISION" > "$data/platform/ssb-revision"
 
 if [ ! -x "$data/pulumi/pulumi" ]; then
   shared=${XDG_CONFIG_HOME:-$HOME/.config}/sst/bin
