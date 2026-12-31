@@ -70,7 +70,7 @@ pub fn changed_file(seen: Vec<(str, str)>) -> Option<str> needs { std.sys.Fs } {
     .None
 }
 
-priv fn paths_of(seen: Vec<(str, str)>) -> Vec<str> {
+pub fn paths_of(seen: Vec<(str, str)>) -> Vec<str> {
     let out: Vec<str> = []
     for pair in seen { out.push(pair.0.clone()) }
     out
@@ -80,7 +80,7 @@ const LOOK_EVERY_MS: i64 = 300
 
 /// Deploys, waits for a change and deploys again, until Ctrl-C.
 pub fn run_dev(env: Vec<str>, cwd: str, config: str, stage: str, create: bool, color: bool)
-    needs { AwsApi, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks, tls.Tls }
+    needs { AwsApi, LocalFunctions, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks, tls.Tls }
     fails { Fail }
 {
     // Open the whole time, so Ctrl-C between two deploys is seen too.
@@ -93,11 +93,33 @@ pub fn run_dev(env: Vec<str>, cwd: str, config: str, stage: str, create: bool, c
     let .Some(aws) = s.aws.clone() else { return dev_loop(s, env, cwd, config, stage, color, .None, signals)? }
     if create { create_events_api(aws)? }
     let link = events_link(s.project, aws)?
-    let result: Result<(), Fail> = provide { http.DnsLookup, http.Client.Live } {
+    let ctx = rpc_context(s)
+    let secret = std.enc.hex_str(random_bytes(24)?)
+    // Every idle function holds one of these; the rest stay free for deploys.
+    let most = http.WorkerPool.max_workers()
+    let workers = if most > 64 { std.num.min(most - 32, 128) } else { std.num.max(most / 2, 1) }
+    let pool = http.WorkerPool.new(http.WorkerConfig { workers, max_response_bytes: MAX_REQUEST, offload: http.OffloadOptions { max_in_flight: 4096 } }) catch {
+        _ => fail Fail { message: "could not start the workers for local functions" }
+    }
+    defer pool.release()
+    let port = std.sync.Atomic.new<u32>(0)
+    let result: Result<(), Fail> = provide { http.DnsLookup, http.Client.Live, http.SseHub.None, LocalRuntime(secret, color) } {
         scope {
+            let working = fork { pool.run() }
+            let serving = fork { serve_local(pool, port) }
+            while port.load(.Acquire) == 0 { sleep_ms(1) }
+            let supervisor = fork { supervise(ctx, port.load(.Acquire), secret, color) }
+            let sender = fork { send_answers(link, aws, color) }
             let connection = fork { keep_connected(link, aws, color) }
-            let r = try dev_loop(s, env, cwd, config, stage, color, .Some(link.clone()), signals)
+            let r: Result<(), Fail> = if port.load(.Acquire) == 1 { .Err(Fail { message: "could not start the server for local functions" }) } else {
+                try dev_loop(s, env, cwd, config, stage, color, .Some(link.clone()), signals)
+            }
             connection.cancel()
+            sender.cancel()
+            supervisor.cancel()
+            serving.cancel()
+            pool.close()
+            working.cancel()
             r
         }
     }
@@ -108,7 +130,7 @@ pub fn run_dev(env: Vec<str>, cwd: str, config: str, stage: str, create: bool, c
 }
 
 priv fn dev_loop(first: Session, env: Vec<str>, cwd: str, config: str, stage: str, color: bool, link: Option<EventsLink>, signals: std.sys.SignalWatcher)
-    needs { AwsApi, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks }
+    needs { AwsApi, LocalFunctions, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks }
     fails { Fail }
 {
     let s = first.clone()
@@ -122,7 +144,7 @@ priv fn dev_loop(first: Session, env: Vec<str>, cwd: str, config: str, stage: st
             if ui.interrupted { return }
             if result is .Err(e) { complain(color, e.message) }
         }
-        say("\n${paint(color, .Dim, "Waiting for changes to the config. Functions don't run locally yet. Press Ctrl-C to stop.")}")
+        say("\n${paint(color, .Dim, "Waiting for changes. Functions run on this machine. Press Ctrl-C to stop.")}")
         while changed_file(watched) is .None {
             if (std.sys.Signals.try_recv(signals) ?? .None) is .Some(_) {
                 say("Stopped. Run `ssb deploy` to replace the dev version of this stage.")

@@ -1,11 +1,6 @@
 /// The connection between `ssb dev` and deployed functions, through AppSync Events.
 namespace ssb
 
-// Message types, as SST's stand-in numbers them.
-const FUNCTION_STARTED: u64 = 0
-const FUNCTION_REQUEST: u64 = 2
-const ANSWER_ERROR: u64 = 4
-
 const EVENTS_PROTOCOL: str = "aws-appsync-event-ws"
 const CONNECT_MS: u64 = 15_000
 const SECOND_NS: u64 = 1_000_000_000
@@ -117,45 +112,33 @@ priv fn publish(link: EventsLink, keys: AwsKeys, to: str, m: Message) needs { ht
         }
         let answer = http.Client.execute(request) catch { e => fail Fail { message: "could not answer a function: $e" } }
         if !answer.is_ok() { fail Fail { message: "AppSync refused a message: ${answer.status}" } }
+        // It can accept the request and still drop the event in it.
+        let result = std.json.Value.parse(std.text.from_utf8_lossy(answer.bytes().to_vec())) ?? .Null
+        if !items_of(at(result, "failed")).is_empty() { fail Fail { message: "AppSync dropped a message: ${at(result, "failed").encode()}" } }
     }
 }
 
-/// The request's id in the HTTP response the stand-in got from Lambda.
-pub fn request_id(raw: str) -> str {
-    for line in raw.lines() {
-        if line.trim().is_empty() { break }
-        let colon = line.find(":") ?? continue
-        let name = line[0..colon].clone()
-        if std.text.ascii_lower_str(name) == "lambda-runtime-aws-request-id" {
-            let value = line[colon + 1..line.len()].clone()
-            return value.trim()
+/// Sends answers to deployed workers, in order, until the task is cancelled.
+pub fn send_answers(link: EventsLink, aws: Aws, color: bool) needs { AwsApi, LocalFunctions, http.Client, std.sys.Clock, std.sys.Stdio } {
+    let ui = Ui { color, command: "deploy" }
+    let cache = KeyCache { keys: AwsKeys { id: "", secret: "", token: "" }, until: 0 }
+    while !std.tasks.scope_cancelled() {
+        let messages = LocalFunctions.take_outbox()
+        for pair in messages {
+            let sent = try { publish(link, cache.get(aws)?, pair.0, pair.1)? }
+            if sent is .Err(e) {
+                ui.event(.Bad, "Error", e.message)
+                // New credentials may be all it needs.
+                cache.until = 0
+            }
         }
+        if messages.is_empty() { sleep_ms(10) }
     }
-    ""
 }
 
-/// The answer to a message from a deployed function, if it needs one. `workers` learns which
-/// function each worker runs.
-pub fn answer_to(m: Message, mut workers: Map<str, str>, ui: Ui) -> Option<Message> needs { std.sys.Stdio } {
-    let text = std.text.from_utf8_lossy(m.body)
-    if m.kind == FUNCTION_STARTED {
-        let name = text_at(std.json.Value.parse(text) ?? .Null, "functionID")
-        if !name.is_empty() { workers.insert(m.source.clone(), name) }
-        return .None
-    }
-    let id = request_id(text)
-    if m.kind != FUNCTION_REQUEST || id.is_empty() { return .None }
-    let name = workers.lookup(m.source) ?? "A function"
-    ui.event(.Warn, "Request", "$name was called, but ssb can't run functions locally yet")
-    let error = std.json.object()
-    error.push("errorType", str_value("NotSupported"))
-    error.push("errorMessage", str_value("ssb dev can't run functions locally yet. Run `ssb deploy` to put the real code back."))
-    .Some(Message { kind: ANSWER_ERROR, source: "dev", id, body: std.bytes.of_str(error.finish().encode()) })
-}
-
-/// Subscribes, then answers messages until the connection ends, which is always a failure.
-priv fn talk(mut conn: http.WsConn, link: EventsLink, aws: Aws, mut cache: KeyCache, mut joiner: Joiner, mut workers: Map<str, str>, mut online: bool, ui: Ui)
-    needs { AwsApi, http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, tls.Tls } fails { Fail }
+/// Subscribes, then takes in messages until the connection ends, which is always a failure.
+priv fn talk(mut conn: http.WsConn, link: EventsLink, aws: Aws, mut cache: KeyCache, mut joiner: Joiner, mut online: bool, ui: Ui)
+    needs { AwsApi, LocalFunctions, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, tls.Tls } fails { Fail }
 {
     let channel = "${link.prefix}/in"
     let lost = "The connection to deployed functions was lost"
@@ -186,11 +169,7 @@ priv fn talk(mut conn: http.WsConn, link: EventsLink, aws: Aws, mut cache: KeyCa
             "data" => {
                 let .Some(m) = joiner.add(text_at(said, "event"), std.sys.Clock.now()) else { continue }
                 if m.source == "dev" { continue }
-                if answer_to(m, mut workers, ui) is .Some(answer) {
-                    // One lost answer is no reason to drop the connection.
-                    let sent = try { publish(link, cache.get(aws)?, m.source, answer)? }
-                    if sent is .Err(e) { ui.event(.Bad, "Error", e.message) }
-                }
+                LocalFunctions.receive(m, std.enc.hex_str(random_bytes(16)?))
             }
             "connection_error" | "subscribe_error" | "error" => fail Fail { message: "AppSync refused the connection: ${at(said, "errors").encode()}" }
             _ => {}
@@ -200,19 +179,18 @@ priv fn talk(mut conn: http.WsConn, link: EventsLink, aws: Aws, mut cache: KeyCa
 
 /// Stays connected until the task is cancelled, reporting when the connection comes and goes.
 pub fn keep_connected(link: EventsLink, aws: Aws, color: bool)
-    needs { AwsApi, http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, tls.Tls }
+    needs { AwsApi, LocalFunctions, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, tls.Tls }
 {
     let ui = Ui { color, command: "deploy" }
     let cache = KeyCache { keys: AwsKeys { id: "", secret: "", token: "" }, until: 0 }
     let joiner = Joiner {}
-    let workers: Map<str, str> = Map.new()
     let shown = ""
     let wait: u64 = 1
     while !std.tasks.scope_cancelled() {
         let online = false
         let ended = try {
             let conn = open_events(link, cache.get(aws)?)?
-            let result = try talk(mut conn, link, aws, mut cache, mut joiner, mut workers, mut online, ui)
+            let result = try talk(mut conn, link, aws, mut cache, mut joiner, mut online, ui)
             conn.abort()
             if result is .Err(e) { fail e.clone() }
         }

@@ -1,0 +1,189 @@
+/// Which functions run on this machine in dev mode, and what each of their workers is doing.
+/// Nothing here starts a process or opens a socket, so every order of events can be tested.
+namespace ssb
+
+// Message types, as SST's stand-in numbers them.
+const FUNCTION_STARTED: u64 = 0
+const KEEP_WAITING: u64 = 1
+const FUNCTION_REQUEST: u64 = 2
+const ANSWER: u64 = 3
+const ANSWER_ERROR: u64 = 4
+const INTRODUCE_AGAIN: u64 = 5
+
+/// A request for a function, with the headers Lambda gave it.
+pub struct LocalRequest { pub id: str, pub headers: Vec<(str, str)>, pub body: Vec<u8> }
+
+/// One deployed stand-in and the local process that answers for it.
+pub struct LocalWorker {
+    pub id: str
+    pub function: str
+    /// The deployed function's environment, which holds its temporary credentials.
+    pub env: Vec<str>
+    pub waiting: Vec<LocalRequest>
+    /// The request its process is answering, or `""`.
+    pub busy: str
+    /// Counts the process's calls for work. Only the newest call may take a request.
+    pub turn: u64
+    /// Raised to replace the process.
+    pub epoch: u64
+}
+
+pub struct LocalState {
+    pub targets: Vec<(str, std.json.Value)> = []
+    pub workers: Vec<LocalWorker> = []
+    /// Messages to deployed workers, in order.
+    pub outbox: Vec<(str, Message)> = []
+    /// Requests that came before their worker introduced itself.
+    pub early: Vec<(str, LocalRequest)> = []
+}
+
+/// The request inside the HTTP response a stand-in got from Lambda.
+pub fn read_request(raw: Vec<u8>) -> Option<LocalRequest> {
+    let reply = http.parse_reply_bounded(raw, false, 67_108_864) catch { _ => return .None }
+    let out = LocalRequest { id: "", headers: [], body: reply.body.clone() }
+    for line in reply.headers.lines() {
+        let colon = line.find(":") ?? continue
+        let name = std.text.ascii_lower_str(line[0..colon].clone())
+        let value = line[colon + 1..line.len()].clone().trim()
+        if name == "lambda-runtime-aws-request-id" { out.id = value.clone() }
+        if name.starts_with("lambda-runtime-") { out.headers.push((name, value)) }
+    }
+    if out.id.is_empty() { .None } else { .Some(out) }
+}
+
+priv fn LocalState.find(s: LocalState, worker: str) -> Option<u64> {
+    for i in 0..s.workers.len() { if s.workers[i].id == worker { return .Some(i) } }
+    .None
+}
+
+priv fn LocalState.post(mut s: LocalState, to: str, kind: u64, id: str, body: str) {
+    s.outbox.push((to.clone(), Message { kind, source: "dev", id: id.clone(), body: std.bytes.of_str(body) }))
+}
+
+pub fn error_body(kind: str, message: str) -> str {
+    let out = std.json.object()
+    out.push("errorType", str_value(kind))
+    out.push("errorMessage", str_value(message))
+    out.finish().encode()
+}
+
+/// Remembers how to build a function. A changed one is built again, with its workers replaced.
+/// Returns whether it changed.
+pub fn LocalState.add_target(mut s: LocalState, target: std.json.Value) -> bool {
+    let name = text_at(target, "functionID")
+    for i in 0..s.targets.len() {
+        if s.targets[i].0 != name { continue }
+        if s.targets[i].1.encode() == target.encode() { return false }
+        s.targets[i] = (name, target.clone())
+        return true
+    }
+    s.targets.push((name, target.clone()))
+    true
+}
+
+/// Takes in a message from a deployed worker.
+pub fn LocalState.receive(mut s: LocalState, m: Message, fresh_id: str) {
+    if m.kind == FUNCTION_STARTED {
+        let said = std.json.Value.parse(std.text.from_utf8_lossy(m.body)) ?? return
+        let function = text_at(said, "functionID")
+        if function.is_empty() || s.find(m.source) is .Some(_) { return }
+        let env: Vec<str> = []
+        for item in items_of(at(said, "environment")) { env.push(item.as_str() ?? "") }
+        let w = LocalWorker { id: m.source.clone(), function, env, waiting: [], busy: "", turn: 0, epoch: 1 }
+        let later: Vec<(str, LocalRequest)> = []
+        for pair in s.early { if pair.0 == m.source { w.waiting.push(pair.1.clone()) } else { later.push(pair.clone()) } }
+        s.early = later
+        s.workers.push(w)
+        return
+    }
+    if m.kind != FUNCTION_REQUEST { return }
+    let request = read_request(m.body) ?? return
+    // Without this the stand-in gives up after 16 seconds.
+    s.post(m.source, KEEP_WAITING, fresh_id, "{}")
+    match s.find(m.source) {
+        .Some(i) => s.workers[i].waiting.push(request)
+        .None => {
+            // It started before this `ssb dev`, or its process is gone.
+            s.early.push((m.source.clone(), request))
+            s.post(m.source, INTRODUCE_AGAIN, "$fresh_id-again", "{}")
+        }
+    }
+}
+
+/// Registers a process's call for work and returns its turn, or `None` for an unknown worker.
+pub fn LocalState.ask(mut s: LocalState, worker: str, epoch: u64) -> Option<u64> {
+    let i = s.find(worker) ?? return .None
+    if s.workers[i].epoch != epoch { return .None }
+    s.workers[i].turn += 1
+    s.workers[i].busy = ""
+    .Some(s.workers[i].turn)
+}
+
+pub enum Work { Request(LocalRequest), Nothing, Outdated }
+
+/// The next request for the call that got `turn`.
+pub fn LocalState.take(mut s: LocalState, worker: str, turn: u64) -> Work {
+    let i = s.find(worker) ?? return .Outdated
+    if s.workers[i].turn != turn { return .Outdated }
+    if s.workers[i].waiting.is_empty() { return .Nothing }
+    let request = s.workers[i].waiting[0].clone()
+    let rest: Vec<LocalRequest> = []
+    for k in 1..s.workers[i].waiting.len() { rest.push(s.workers[i].waiting[k].clone()) }
+    s.workers[i].waiting = rest
+    s.workers[i].busy = request.id.clone()
+    .Request(request)
+}
+
+/// Passes on a process's answer, unless that request was already answered.
+pub fn LocalState.answer(mut s: LocalState, worker: str, request: str, failed: bool, body: Vec<u8>) -> bool {
+    let i = s.find(worker) ?? return false
+    if s.workers[i].busy != request { return false }
+    s.workers[i].busy = ""
+    s.outbox.push((worker.clone(), Message { kind: if failed { ANSWER_ERROR } else { ANSWER }, source: "dev", id: request.clone(), body: body.clone() }))
+    true
+}
+
+/// Answers everything a worker still owes with an error, so no caller is left waiting.
+pub fn LocalState.give_up(mut s: LocalState, worker: str, message: str) {
+    let i = s.find(worker) ?? return
+    let owed: Vec<str> = []
+    if !s.workers[i].busy.is_empty() { owed.push(s.workers[i].busy.clone()) }
+    for r in s.workers[i].waiting { owed.push(r.id.clone()) }
+    s.workers[i].busy = ""
+    s.workers[i].waiting = []
+    for id in owed { s.post(worker, ANSWER_ERROR, id, error_body("LocalError", message)) }
+}
+
+/// A process ended by itself. The worker is forgotten, and introduces itself at its next request.
+/// Returns whether it still owed an answer.
+pub fn LocalState.ended(mut s: LocalState, worker: str, epoch: u64) -> bool {
+    let i = s.find(worker) ?? return false
+    if s.workers[i].epoch != epoch { return false }
+    let owed = !s.workers[i].busy.is_empty()
+    // Requests it never took go to its next process.
+    let kept = s.workers[i].waiting.clone()
+    s.workers[i].waiting = []
+    s.give_up(worker, "The function's process ended before it answered.")
+    if !kept.is_empty() {
+        s.workers[i].waiting = kept
+        s.workers[i].epoch += 1
+        return owed
+    }
+    let left: Vec<LocalWorker> = []
+    for w in s.workers { if w.id != worker { left.push(w.clone()) } }
+    s.workers = left
+    owed
+}
+
+/// Replaces the processes of a function whose code changed.
+pub fn LocalState.restart(mut s: LocalState, function: str) {
+    for i in 0..s.workers.len() {
+        if s.workers[i].function != function { continue }
+        let busy = s.workers[i].busy.clone()
+        if !busy.is_empty() {
+            s.workers[i].busy = ""
+            s.post(s.workers[i].id.clone(), ANSWER_ERROR, busy, error_body("LocalError", "The function was changed while it answered."))
+        }
+        s.workers[i].epoch += 1
+    }
+}

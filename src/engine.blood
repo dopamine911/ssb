@@ -208,7 +208,7 @@ export default result;
 
 /// Runs a stack command from lock to unlock.
 pub fn run_stack(s: Session, input: RunInput, mut ui: Ui) -> Report
-    needs { AwsApi, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks }
+    needs { AwsApi, LocalFunctions, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks }
     fails { Fail }
 {
     let p = s.project.clone()
@@ -235,7 +235,7 @@ pub fn run_stack(s: Session, input: RunInput, mut ui: Ui) -> Report
 }
 
 priv fn run_locked(s: Session, input: RunInput, update: Update, signals: std.sys.SignalWatcher, mut ui: Ui, mut keep_lock: bool) -> Report
-    needs { AwsApi, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks }
+    needs { AwsApi, LocalFunctions, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks }
     fails { Fail }
 {
     let p = s.project.clone()
@@ -329,18 +329,23 @@ pub struct Outcome {
     pub clean_exit: bool
 }
 
-/// Runs Pulumi beside the RPC server its program calls back into.
-priv fn with_rpc(s: Session, w: Workdir, args: Vec<str>, input: RunInput, update: Update, signals: std.sys.SignalWatcher, mut ui: Ui) -> Outcome
-    needs { AwsApi, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks }
-    fails { Fail }
-{
+pub fn rpc_context(s: Session) -> RpcContext {
     let p = s.project.clone()
-    let ctx = RpcContext {
+    RpcContext {
         root: p.root, work: p.work, data: p.data, env: p.env,
         aws: s.aws.clone(),
         function_builds: limit(s.project.env, "SST_BUILD_CONCURRENCY_FUNCTION", limit(s.project.env, "SST_BUILD_CONCURRENCY", 4)),
         commands: limit(s.project.env, "SST_BUILD_CONCURRENCY_SITE", 1),
     }
+}
+
+/// Runs Pulumi beside the RPC server its program calls back into.
+priv fn with_rpc(s: Session, w: Workdir, args: Vec<str>, input: RunInput, update: Update, signals: std.sys.SignalWatcher, mut ui: Ui) -> Outcome
+    needs { AwsApi, LocalFunctions, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks }
+    fails { Fail }
+{
+    let p = s.project.clone()
+    let ctx = rpc_context(s)
     let workers = std.num.min(16, http.WorkerPool.max_workers())
     let pool = http.WorkerPool.new(http.WorkerConfig { workers, offload: http.OffloadOptions { max_in_flight: 4096 } }) catch {
         _ => fail Fail { message: "could not start the component server's workers" }

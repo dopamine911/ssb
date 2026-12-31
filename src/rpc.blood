@@ -44,7 +44,7 @@ priv fn rust_permit() -> std.sync.Semaphore { std.sync.Semaphore.new(1) }
 priv fn no_regions() -> std.sync.Mutex<Map<str, str>> { std.sync.Mutex.new(Map.new<str, str>()) }
 
 pub layer RpcWorker(ctx: RpcContext): http.WorkerHandler
-    needs { AwsApi, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    needs { AwsApi, LocalFunctions, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
 {
     let functions: std.sync.Semaphore = function_permits(ctx)
     let commands: std.sync.Semaphore = command_permits(ctx)
@@ -70,8 +70,11 @@ pub layer RpcWorker(ctx: RpcContext): http.WorkerHandler
             // Held across the call, so two components can't both create a region's buckets.
             "Provider.Aws.Bootstrap" => regions.with { mut seen => try bootstrap_region(ctx, text_at(input, "region"), mut seen) }
             "Provider.Aws.Appsync" => try events_answer(ctx)
-            // Functions register here to run on this machine, which ssb can't do yet.
-            "Runtime.AddTarget" => .Ok(.Bool(true))
+            // How `ssb dev` learns to build a function that runs on this machine.
+            "Runtime.AddTarget" => {
+                let _ = LocalFunctions.add_target(input)
+                .Ok(.Bool(true))
+            }
             _ => try aws_resource(ctx, method, input)
         }
         let out = std.json.object()
@@ -140,7 +143,7 @@ pub fn split_handler(handler: str) -> (str, str) {
     (handler[0..dot].clone(), handler[dot..handler.len()].clone())
 }
 
-priv fn build_function(ctx: RpcContext, input: std.json.Value) -> std.json.Value
+pub fn build_function(ctx: RpcContext, input: std.json.Value) -> std.json.Value
     needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Fail }
 {
     let handler = text_at(input, "handler")
@@ -148,6 +151,7 @@ priv fn build_function(ctx: RpcContext, input: std.json.Value) -> std.json.Value
     let out = bundle.clone()
     let errors: Vec<str> = []
     let maps: Vec<str> = []
+    let inputs: Vec<str> = []
     let runtime = text_at(input, "runtime")
     if bundle.is_empty() {
         if !runtime.starts_with("node") && !runtime.starts_with("python") && runtime != "go" && runtime != "rust" {
@@ -184,6 +188,7 @@ priv fn build_function(ctx: RpcContext, input: std.json.Value) -> std.json.Value
         spec.push("properties", props)
         let built = build_js(ctx.data, ctx.work, ctx.root, ctx.env, spec.finish())?
         errors = built.errors.clone()
+        inputs = built.inputs.clone()
         if errors.is_empty() {
             if props.get_view("sourceMap") is .None {
                 for f in built.files { if f.ends_with(".map") { maps.push(f.clone()) } }
@@ -205,6 +210,7 @@ priv fn build_function(ctx: RpcContext, input: std.json.Value) -> std.json.Value
     answer.push("handler", str_value(handler))
     answer.push("errors", str_list(errors)?)
     answer.push("sourcemaps", str_list(maps)?)
+    answer.push("inputs", str_list(inputs)?)
     answer.finish()
 }
 

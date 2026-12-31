@@ -63,23 +63,6 @@ test "credentials are replaced five minutes before they expire" {
     assert key_life("", now) == 300 && key_life("soon", now) == 0
 }
 
-test "a request from a deployed function is answered with an error for that request" {
-    provide { std.sys.Host } {
-        let ui = Ui { color: false, command: "deploy" }
-        let workers: Map<str, str> = Map.new()
-        let started = Message { kind: 0, source: "w1", id: "m", body: std.bytes.of_str("{\"functionID\":\"Api\",\"environment\":[]}") }
-        assert answer_to(started, mut workers, ui) is .None
-        assert workers.lookup("w1") == .Some("Api")
-        let raw = "HTTP/1.1 200 OK\r\nLambda-Runtime-Aws-Request-Id: r-1\r\n\r\nlambda-runtime-aws-request-id: fake"
-        let asked = Message { kind: 2, source: "w1", id: "m", body: std.bytes.of_str(raw) }
-        let answer = answer_to(asked, mut workers, ui) ?? fail Fail { message: "no answer" }
-        assert answer.kind == 4 && answer.id == "r-1" && answer.source == "dev"
-        assert text_at(json(std.text.from_utf8_lossy(answer.body)), "errorMessage").contains("ssb deploy")
-        let unnamed = Message { kind: 2, source: "w1", id: "m", body: std.bytes.of_str("HTTP/1.1 200 OK\r\n\r\nlambda-runtime-aws-request-id: fake") }
-        assert answer_to(unnamed, mut workers, ui) is .None
-    }
-}
-
 test "damaged and abandoned packets are dropped" {
     let j = Joiner {}
     assert j.add("not json", 0) is .None

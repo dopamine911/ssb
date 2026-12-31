@@ -117,7 +117,7 @@ pub fn valid_secret_name(name: str) -> bool {
 
 pub fn main() -> u8 {
     // OpenSSL is native code, which Blood lets only `main` bring in.
-    provide { std.sys.Host, std.tasks.PoolTasks, AwsApi.Cli, tls.openssl.Sys, tls.openssl.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, AwsApi.Cli, LocalFunctions.Live, tls.openssl.Sys, tls.openssl.Live } {
         let parsed = try { cli.parse<Cli>(join_secret(std.os.args()))? } catch { u => return cli.report(u) }
         let color = std.sys.Stdio.is_tty(1) && std.sys.Env.var_non_empty("NO_COLOR") is .None
         try {
@@ -135,7 +135,7 @@ pub fn main() -> u8 {
 priv fn success(color: bool, message: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("${paint(color, .Good, "✓")}  $message") }
 
 priv fn execute(parsed: Cli, color: bool)
-    needs { AwsApi, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks, tls.Tls }
+    needs { AwsApi, LocalFunctions, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks, tls.Tls }
     fails { Fail }
 {
     if parsed.command is .Version {
@@ -214,7 +214,7 @@ priv fn execute(parsed: Cli, color: bool)
 
 /// Runs a stack command and returns the property changes it found, for `diff`.
 priv fn run_command_ui(s: Session, input: RunInput, color: bool) -> str
-    needs { AwsApi, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks }
+    needs { AwsApi, LocalFunctions, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks }
     fails { Fail }
 {
     let ui = Ui { color, command: input.command.clone() }
