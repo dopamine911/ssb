@@ -1,0 +1,234 @@
+/// The connection between `ssb dev` and deployed functions, through AppSync Events.
+namespace ssb
+
+// Message types, as SST's stand-in numbers them.
+const FUNCTION_STARTED: u64 = 0
+const FUNCTION_REQUEST: u64 = 2
+const ANSWER_ERROR: u64 = 4
+
+const EVENTS_PROTOCOL: str = "aws-appsync-event-ws"
+const CONNECT_MS: u64 = 15_000
+const SECOND_NS: u64 = 1_000_000_000
+
+/// Where to connect. It changes when the app, stage or region does.
+@derive(std.Eq)
+pub struct EventsLink { pub http: str, pub realtime: str, pub aws_region: str, pub prefix: str }
+
+pub fn events_link(p: Project, aws: Aws) -> EventsLink needs { AwsApi } fails { Fail } {
+    let api = events_api(aws)?
+    EventsLink { http: text_at(api, "http"), realtime: text_at(api, "realtime"), aws_region: aws.aws_region.clone(), prefix: "/sst/${p.name}/${p.stage}" }
+}
+
+/// Credentials from the AWS CLI, which takes a second to answer, kept until shortly before they expire.
+struct KeyCache { keys: AwsKeys, until: u64 }
+
+priv fn KeyCache.get(mut c: KeyCache, aws: Aws) -> AwsKeys needs { AwsApi, std.sys.Clock } fails { Fail } {
+    let now = std.sys.Clock.now()
+    if now < c.until { return c.keys.clone() }
+    let answer = AwsApi.credentials(aws) catch { e => fail e.to_fail() }
+    c.keys = aws_keys(answer)
+    c.until = now + key_life(text_at(answer, "Expiration"), std.sys.Clock.wall()) * SECOND_NS
+    c.keys.clone()
+}
+
+/// How many seconds credentials may be reused. Ones without an expiry can still be replaced.
+pub fn key_life(expires: str, now: std.time.Timestamp) -> u64 {
+    if expires.is_empty() { return 300 }
+    let at = std.time.parse_rfc3339(expires) ?? return 0
+    let left = (at.ns - now.ns) / 1_000_000_000 - 300
+    if left <= 0 { 0 } else { left.to_u64() }
+}
+
+const EVENT_HEADERS: [(str, str); 3] = [
+    ("accept", "application/json, text/javascript"), ("content-encoding", "amz-1.0"), ("content-type", "application/json; charset=UTF-8"),
+]
+
+/// The signed headers AppSync wants inside its messages, as JSON.
+priv fn authorization(link: EventsLink, keys: AwsKeys, body: str) -> std.json.Value needs { std.sys.Clock } {
+    let out = std.json.object()
+    for h in signed_headers(keys, link.http, "/event", EVENT_HEADERS.to_vec(), body, link.aws_region, "appsync", amz_time(now_text())) {
+        out.push(if h.0 == "authorization" { "Authorization" } else { h.0 }, str_value(h.1))
+    }
+    out.finish()
+}
+
+/// The request with AWS's signature as a second WebSocket protocol, which Blood's client can't send.
+pub fn with_signature(request: str, auth: std.json.Value) -> str fails { Fail } {
+    let line = "Sec-WebSocket-Protocol: $EVENTS_PROTOCOL\r\n"
+    if !request.contains(line) { fail Fail { message: "could not add the signature to the WebSocket request" } }
+    let signature = std.enc.base64_str(auth.encode(), .Standard).replace("+", "-").replace("/", "_").replace("=", "")
+    request.replace(line, "Sec-WebSocket-Protocol: $EVENTS_PROTOCOL, header-$signature\r\n")
+}
+
+priv fn open_socket(host: str) -> http.Socket
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, tls.Tls } fails { Fail }
+{
+    let addrs = std.sys.Dns.resolve(host) catch { _ => fail Fail { message: "could not find $host" } }
+    let roots = tls.TrustStore.system() catch { _ => fail Fail { message: "could not read the system's certificates" } }
+    let name = tls.ServerName.parse(host) catch { _ => fail Fail { message: "bad events API address $host" } }
+    // Drawn before connecting, so a failure here can't leave a socket open.
+    let seed: [u8; 32] = [0; 32]
+    let drawn = random_bytes(32)?
+    for i in 0..32 { seed[i] = drawn[i] }
+    let trouble = "no IPv4 address"
+    for addr in addrs {
+        let .Some(http.Ip.V4 { addr: bits }) = http.parse_ip(addr) else { continue }
+        let wait = std.os.Timespec { sec: (CONNECT_MS / 1000).to_i64(), nsec: 0 }
+        let dialed = try std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(bits), 443), .Some(wait))
+        match move dialed {
+            .Err(e) => { trouble = "$e" }
+            .Ok(fd) => {
+                let config = tls.ClientConfig { server_name: name.clone(), roots: roots.clone(), alpn: ["http/1.1"] }
+                let now = std.sys.Clock.now()
+                let hs = tls.io.Handshake.client(config, fd, seed, std.sys.Clock.wall(), now / 1_000_000, CONNECT_MS) catch {
+                    e => fail Fail { message: "could not secure the connection to $host: $e" }
+                }
+                return http.Socket.handshake(hs, now + CONNECT_MS * 1_000_000) catch { _ => fail Fail { message: "could not secure the connection to $host" } }
+            }
+        }
+    }
+    fail Fail { message: "could not connect to $host: $trouble" }
+}
+
+priv fn open_events(link: EventsLink, keys: AwsKeys) -> http.WsConn
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, tls.Tls } fails { Fail }
+{
+    let nonce: [u8; 16] = [0; 16]
+    let drawn = random_bytes(16)?
+    for i in 0..16 { nonce[i] = drawn[i] }
+    let scratch = std.bytes.Bytes.new()
+    let client = http.WsClient.connect_into(link.realtime, "/event/realtime", nonce, [], .Some(EVENTS_PROTOCOL), http.WsClientConfig {}, mut scratch) catch {
+        e => fail Fail { message: "could not prepare the WebSocket request: $e" }
+    }
+    client.push_unsent_tx(with_signature(std.text.from_utf8_lossy(scratch.view_of()), authorization(link, keys, "{}"))?)
+    let socket = open_socket(link.realtime)?
+    http.WsConn.from_socket(socket, client, std.sys.Clock.now() + CONNECT_MS * 1_000_000) catch {
+        e => fail Fail { message: "AppSync refused the connection: $e" }
+    }
+}
+
+/// Sends `m` to the deployed worker `to`.
+priv fn publish(link: EventsLink, keys: AwsKeys, to: str, m: Message) needs { http.Client, std.sys.Clock } fails { Fail } {
+    for packet in to_packets(m) {
+        let body = "{\"channel\":${std.json.encode("${link.prefix}/$to/in")},\"events\":[${std.json.encode(packet)}]}"
+        let request = http.ClientRequest.post("https://${link.http}/event").with_bytes_body(std.bytes.of_str(body))
+        for h in signed_headers(keys, link.http, "/event", [("content-type", "application/json")], body, link.aws_region, "appsync", amz_time(now_text())) {
+            if h.0 != "host" { request = request.with_header(h.0, h.1) catch { _ => fail Fail { message: "could not sign a message" } } }
+        }
+        let answer = http.Client.execute(request) catch { e => fail Fail { message: "could not answer a function: $e" } }
+        if !answer.is_ok() { fail Fail { message: "AppSync refused a message: ${answer.status}" } }
+    }
+}
+
+/// The request's id in the HTTP response the stand-in got from Lambda.
+pub fn request_id(raw: str) -> str {
+    for line in raw.lines() {
+        if line.trim().is_empty() { break }
+        let colon = line.find(":") ?? continue
+        let name = line[0..colon].clone()
+        if std.text.ascii_lower_str(name) == "lambda-runtime-aws-request-id" {
+            let value = line[colon + 1..line.len()].clone()
+            return value.trim()
+        }
+    }
+    ""
+}
+
+/// The answer to a message from a deployed function, if it needs one. `workers` learns which
+/// function each worker runs.
+pub fn answer_to(m: Message, mut workers: Map<str, str>, ui: Ui) -> Option<Message> needs { std.sys.Stdio } {
+    let text = std.text.from_utf8_lossy(m.body)
+    if m.kind == FUNCTION_STARTED {
+        let name = text_at(std.json.Value.parse(text) ?? .Null, "functionID")
+        if !name.is_empty() { workers.insert(m.source.clone(), name) }
+        return .None
+    }
+    let id = request_id(text)
+    if m.kind != FUNCTION_REQUEST || id.is_empty() { return .None }
+    let name = workers.lookup(m.source) ?? "A function"
+    ui.event(.Warn, "Request", "$name was called, but ssb can't run functions locally yet")
+    let error = std.json.object()
+    error.push("errorType", str_value("NotSupported"))
+    error.push("errorMessage", str_value("ssb dev can't run functions locally yet. Run `ssb deploy` to put the real code back."))
+    .Some(Message { kind: ANSWER_ERROR, source: "dev", id, body: std.bytes.of_str(error.finish().encode()) })
+}
+
+/// Subscribes, then answers messages until the connection ends, which is always a failure.
+priv fn talk(mut conn: http.WsConn, link: EventsLink, aws: Aws, mut cache: KeyCache, mut joiner: Joiner, mut workers: Map<str, str>, mut online: bool, ui: Ui)
+    needs { AwsApi, http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, tls.Tls } fails { Fail }
+{
+    let channel = "${link.prefix}/in"
+    let lost = "The connection to deployed functions was lost"
+    conn.send_text("{\"type\":\"connection_init\"}", std.sys.Clock.now() + 10 * SECOND_NS) catch { _ => fail Fail { message: lost } }
+    let quiet = 30 * SECOND_NS
+    loop {
+        let event = conn.next_event(std.sys.Clock.now() + quiet) catch { _ => fail Fail { message: lost } }
+        let text = match event {
+            .Some(http.WsEvent.Message(http.WsMessage.Text(t))) => t
+            .None | .Some(http.WsEvent.Closed(_)) => fail Fail { message: lost }
+            _ => continue
+        }
+        let said = std.json.Value.parse(text) ?? continue
+        match text_at(said, "type") {
+            "connection_ack" => {
+                quiet = (at(said, "connectionTimeoutMs").as_u64() ?? 300_000) * 1_000_000
+                let ask = std.json.object()
+                ask.push("type", str_value("subscribe"))
+                ask.push("id", str_value(std.enc.hex_str(random_bytes(16)?)))
+                ask.push("channel", str_value(channel))
+                ask.push("authorization", authorization(link, cache.get(aws)?, "{\"channel\":${std.json.encode(channel)}}"))
+                conn.send_text(ask.finish().encode(), std.sys.Clock.now() + 10 * SECOND_NS) catch { _ => fail Fail { message: lost } }
+            }
+            "subscribe_success" => {
+                online = true
+                ui.event(.Good, "Connected", "to deployed functions")
+            }
+            "data" => {
+                let .Some(m) = joiner.add(text_at(said, "event"), std.sys.Clock.now()) else { continue }
+                if m.source == "dev" { continue }
+                if answer_to(m, mut workers, ui) is .Some(answer) {
+                    // One lost answer is no reason to drop the connection.
+                    let sent = try { publish(link, cache.get(aws)?, m.source, answer)? }
+                    if sent is .Err(e) { ui.event(.Bad, "Error", e.message) }
+                }
+            }
+            "connection_error" | "subscribe_error" | "error" => fail Fail { message: "AppSync refused the connection: ${at(said, "errors").encode()}" }
+            _ => {}
+        }
+    }
+}
+
+/// Stays connected until the task is cancelled, reporting when the connection comes and goes.
+pub fn keep_connected(link: EventsLink, aws: Aws, color: bool)
+    needs { AwsApi, http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, tls.Tls }
+{
+    let ui = Ui { color, command: "deploy" }
+    let cache = KeyCache { keys: AwsKeys { id: "", secret: "", token: "" }, until: 0 }
+    let joiner = Joiner {}
+    let workers: Map<str, str> = Map.new()
+    let shown = ""
+    let wait: u64 = 1
+    while !std.tasks.scope_cancelled() {
+        let online = false
+        let ended = try {
+            let conn = open_events(link, cache.get(aws)?)?
+            let result = try talk(mut conn, link, aws, mut cache, mut joiner, mut workers, mut online, ui)
+            conn.abort()
+            if result is .Err(e) { fail e.clone() }
+        }
+        if std.tasks.scope_cancelled() { return }
+        if online { wait = 1 }
+        if ended is .Err(e) {
+            // Said once, not at every try.
+            if online || e.message != shown { ui.event(.Warn, "Connection", "${e.message}. Trying again.") }
+            shown = e.message.clone()
+        }
+        // The next try asks for new credentials: these may be why it failed.
+        cache.until = 0
+        for _ in 0..wait * 5 {
+            if std.tasks.scope_cancelled() { return }
+            sleep_ms(200)
+        }
+        wait = std.num.min(wait * 2, 30)
+    }
+}
