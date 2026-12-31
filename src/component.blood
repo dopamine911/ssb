@@ -1,0 +1,51 @@
+/// Components written in Blood. `components/blood.ts` asks what to do and carries out the answer,
+/// which is an expression; that file lists the kinds there are.
+namespace ssb
+
+/// Answers `ssb component <method>`: `sst:aws:Queue.new` is the constructor of `Queue`.
+pub fn run_component(method: str, input: std.json.Value) -> std.json.Value fails { Fail } {
+    let dot = method.rfind(".") ?? fail Fail { message: "unknown component method $method" }
+    let member = method[dot + 1..method.len()].clone()
+    match method[0..dot].clone() {
+        "sst:aws:Queue" => queue_member(member, input)?
+        "sst:aws:QueueLambdaSubscriber" => queue_subscriber_member(member, input)?
+        _ => fail Fail { message: "unknown component method $method" }
+    }
+}
+
+/// An expression from its JSON, with `<name>` standing for `name`. Never put a value of the user's
+/// in one as an object: its keys would be read as part of the expression. Use `$get` for those.
+pub fn expression(text: str, name: str) -> std.json.Value fails { Fail } {
+    parse_json(fill(text, "<name>", name), "a component's description")?
+}
+
+/// `text`, which is JSON, with `value` in the place of `mark` inside its strings.
+pub fn fill(text: str, mark: str, value: str) -> str {
+    let quoted = str_value(value).encode()
+    text.replace(mark, quoted[1..quoted.len() - 1].clone())
+}
+
+pub fn number_value(n: u64) -> std.json.Value { std.json.Value.parse("$n") ?? .Null }
+
+pub fn list_value(items: Vec<std.json.Value>) -> std.json.Value {
+    let parts: Vec<str> = []
+    for item in items { parts.push(item.encode()) }
+    std.json.Value.parse("[${std.text.join(parts, ",")}]") ?? .Null
+}
+
+/// "5 minutes" as seconds.
+pub fn to_seconds(duration: str) -> u64 fails { Fail } {
+    let bad = Fail { message: "Invalid duration $duration" }
+    let space = duration.find(" ") ?? fail bad
+    let count = std.num.parse_u64(duration[0..space].clone()) ?? fail bad
+    let unit = std.text.ascii_lower_str(duration[space + 1..duration.len()].clone())
+    let units: Vec<(str, u64)> = [("second", 1), ("minute", 60), ("hour", 3600), ("day", 86400)]
+    for pair in units { if unit.starts_with(pair.0) { return count * pair.1 } }
+    fail bad
+}
+
+/// A duration setting as seconds, or `fallback` when it isn't set.
+pub fn seconds_or(v: std.json.Value, fallback: u64) -> std.json.Value fails { Fail } {
+    if v.is_null() { return number_value(fallback) }
+    number_value(to_seconds(v.as_str() ?? "")?)
+}
