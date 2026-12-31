@@ -1,0 +1,90 @@
+/// Signing against AWS's published example, and packets arriving in every order.
+namespace ssb
+
+test "a signature matches AWS's published example" {
+    let keys = AwsKeys { id: "AKIDEXAMPLE", secret: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY", token: "" }
+    let time = amz_time("2015-08-30T12:36:00Z")
+    assert time == "20150830T123600Z" && amz_time("2015-08-30T12:36:00.123456Z") == time
+    let headers = signed_headers(keys, "example.amazonaws.com", "/", [], "", "us-east-1", "service", time)
+    assert headers[headers.len() - 1].1 == "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/service/aws4_request, SignedHeaders=host;x-amz-date, Signature=5da7c1a2acd57cee7505fc6676e4e544621c30862966e37dddb68e92efbe5d6b"
+}
+
+test "a session token is sent and signed, in sorted order" {
+    let keys = AwsKeys { id: "A", secret: "s", token: "token" }
+    let headers = signed_headers(keys, "h", "/event", [("content-type", "x"), ("accept", "y")], "{}", "r", "appsync", "20150830T123600Z")
+    assert headers.contains(("x-amz-security-token", "token"))
+    assert headers[headers.len() - 1].1.contains("SignedHeaders=accept;content-type;host;x-amz-date;x-amz-security-token,")
+}
+
+priv fn message_of(size: u64) -> Message {
+    let body: Vec<u8> = []
+    for i in 0..size { body.push((i % 251).to_u8()) }
+    Message { kind: 2, source: "w", id: "a", body }
+}
+
+test "messages survive being split, whatever their size" {
+    for size in [0u64, 1, PACKET_BYTES, PACKET_BYTES + 1, 300_000] {
+        let packets = to_packets(message_of(size))
+        assert packets.len() == std.num.max(1, (size + PACKET_BYTES - 1) / PACKET_BYTES)
+        let j = Joiner {}
+        for i in 0..packets.len() {
+            assert packets[i].len() < 240_000
+            let got = j.add(packets[i], 0)
+            if i + 1 < packets.len() { assert got is .None } else { assert got is .Some(m) && m.body == message_of(size).body && m.id == "a" }
+        }
+    }
+}
+
+test "packets can arrive out of order, twice and mixed with others" {
+    let packets = to_packets(message_of(400_000))
+    assert packets.len() == 4
+    let j = Joiner {}
+    for i in [3u64, 1, 1] { assert j.add(packets[i], 0) is .None }
+    let other = to_packets(Message { kind: 2, source: "other", id: "a", body: std.bytes.of_str("x") })
+    assert j.add(other[0], 0) is .Some(_)
+    assert j.add(packets[0], 0) is .None
+    assert j.add(packets[2], 0) is .Some(m) && m.body == message_of(400_000).body
+    for p in packets { assert j.add(p, 0) is .None }
+}
+
+test "the signature is added as a second WebSocket protocol, and nothing else changes" {
+    let request = "GET /event/realtime HTTP/1.1\r\nSec-WebSocket-Protocol: aws-appsync-event-ws\r\n\r\n"
+    let auth = std.json.object()
+    auth.push("a", str_value("??>>~~"))
+    let signed = with_signature(request, auth.finish())?
+    assert signed == "GET /event/realtime HTTP/1.1\r\nSec-WebSocket-Protocol: aws-appsync-event-ws, header-eyJhIjoiPz8-Pn5-In0\r\n\r\n"
+    assert (try with_signature("GET / HTTP/1.1\r\n\r\n", .Null)) is .Err(_)
+}
+
+test "credentials are replaced five minutes before they expire" {
+    let now = std.time.parse_rfc3339("2026-01-01T00:00:00Z")?
+    assert key_life("2026-01-01T01:00:00+00:00", now) == 3300
+    assert key_life("2026-01-01T00:04:00Z", now) == 0 && key_life("2025-01-01T00:00:00Z", now) == 0
+    assert key_life("", now) == 300 && key_life("soon", now) == 0
+}
+
+test "a request from a deployed function is answered with an error for that request" {
+    provide { std.sys.Host } {
+        let ui = Ui { color: false, command: "deploy" }
+        let workers: Map<str, str> = Map.new()
+        let started = Message { kind: 0, source: "w1", id: "m", body: std.bytes.of_str("{\"functionID\":\"Api\",\"environment\":[]}") }
+        assert answer_to(started, mut workers, ui) is .None
+        assert workers.lookup("w1") == .Some("Api")
+        let raw = "HTTP/1.1 200 OK\r\nLambda-Runtime-Aws-Request-Id: r-1\r\n\r\nlambda-runtime-aws-request-id: fake"
+        let asked = Message { kind: 2, source: "w1", id: "m", body: std.bytes.of_str(raw) }
+        let answer = answer_to(asked, mut workers, ui) ?? fail Fail { message: "no answer" }
+        assert answer.kind == 4 && answer.id == "r-1" && answer.source == "dev"
+        assert text_at(json(std.text.from_utf8_lossy(answer.body)), "errorMessage").contains("ssb deploy")
+        let unnamed = Message { kind: 2, source: "w1", id: "m", body: std.bytes.of_str("HTTP/1.1 200 OK\r\n\r\nlambda-runtime-aws-request-id: fake") }
+        assert answer_to(unnamed, mut workers, ui) is .None
+    }
+}
+
+test "damaged and abandoned packets are dropped" {
+    let j = Joiner {}
+    assert j.add("not json", 0) is .None
+    assert j.add("{\"type\":2,\"source\":\"w\",\"id\":\"a\",\"index\":4000000000,\"data\":\"\",\"final\":true}", 0) is .None
+    let packets = to_packets(message_of(200_000))
+    assert j.add(packets[0], 0) is .None
+    assert j.add(packets[1], FORGET_AFTER_NS) is .None
+}

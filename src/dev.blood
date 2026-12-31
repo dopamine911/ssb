@@ -80,7 +80,7 @@ const LOOK_EVERY_MS: i64 = 300
 
 /// Deploys, waits for a change and deploys again, until Ctrl-C.
 pub fn run_dev(env: Vec<str>, cwd: str, config: str, stage: str, create: bool, color: bool)
-    needs { AwsApi, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks }
+    needs { AwsApi, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks, tls.Tls }
     fails { Fail }
 {
     // Open the whole time, so Ctrl-C between two deploys is seen too.
@@ -90,10 +90,28 @@ pub fn run_dev(env: Vec<str>, cwd: str, config: str, stage: str, create: bool, c
     if bool_at(s.project.app, "protect") {
         fail Fail { message: "Cannot run dev on a protected stage. Use another stage, or remove the `protect` property from sst.config.ts." }
     }
-    if s.aws is .Some(aws) {
-        if create { create_events_api(aws)? }
-        let _ = events_api(aws)?
+    let .Some(aws) = s.aws.clone() else { return dev_loop(s, env, cwd, config, stage, color, .None, signals)? }
+    if create { create_events_api(aws)? }
+    let link = events_link(s.project, aws)?
+    let result: Result<(), Fail> = provide { http.DnsLookup, http.Client.Live } {
+        scope {
+            let connection = fork { keep_connected(link, aws, color) }
+            let r = try dev_loop(s, env, cwd, config, stage, color, .Some(link.clone()), signals)
+            connection.cancel()
+            r
+        }
     }
+    match move result {
+        .Ok(_) => {}
+        .Err(e) => fail e
+    }
+}
+
+priv fn dev_loop(first: Session, env: Vec<str>, cwd: str, config: str, stage: str, color: bool, link: Option<EventsLink>, signals: std.sys.SignalWatcher)
+    needs { AwsApi, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks }
+    fails { Fail }
+{
+    let s = first.clone()
     let watched = stamps([s.project.config.clone()])
     let ready = true
     while true {
@@ -117,6 +135,9 @@ pub fn run_dev(env: Vec<str>, cwd: str, config: str, stage: str, create: bool, c
         watched = stamps(paths_of(watched))
         match try open_session(env, cwd, config, stage) {
             .Ok(next) => {
+                if next.aws is .Some(aws) && link is .Some(old) {
+                    if events_link(next.project, aws)? != old { fail Fail { message: "The app's name or region changed. Start `ssb dev` again." } }
+                }
                 s = next
                 ready = true
             }

@@ -7,7 +7,7 @@
 
 ## Set up
 
-You need git, node, npm, bun, go, curl, Clang 16+, the AWS CLI v2 and Blood 0.0.27.
+You need Linux, git, node, npm, bun, go, curl, Clang 16+, OpenSSL 3 with its headers (`libssl-dev` on Debian and Ubuntu), the AWS CLI v2 and Blood 0.0.27.
 
 ```sh
 ./scripts/setup.sh       # builds SST's components, installs esbuild and Pulumi in ~/.local/share/ssb
@@ -52,7 +52,7 @@ It doesn't generate Python or Ruby types.
 - The lock is created conditionally, so two deploys can't both take it.
 - If the final state can't be saved, the stage stays locked and the state file is kept. `sst` deletes it and unlocks.
 - The component server listens on `127.0.0.1` and refuses requests a web page could send. `sst` listens on every interface.
-- AWS is called through the `aws` CLI, so credentials don't pass through Blood's TLS.
+- AWS is called through the `aws` CLI, except for dev mode's connection to deployed functions. That one is written in Blood and secured by the system's OpenSSL, not by Blood's own TLS. Blood's OpenSSL package is an early version for Linux only.
 - Files with a cache header are uploaded only when they change. `sst` uploads them on every update that touches the site's files.
 - Router and key-value updates give up after 100 conflicts with other deploys. `sst` retries forever.
 - Shared buckets are created only when AWS confirms the account has no SST bootstrap, not when the check fails.
@@ -64,7 +64,7 @@ It doesn't generate Python or Ruby types.
 
 `ssb dev` deploys the stage in dev mode, then deploys again whenever `sst.config.ts` or a file it imports is saved. A failed deploy shows its error and keeps waiting. Ctrl-C stops it.
 
-**Functions don't answer yet.** Dev mode replaces their code with a stand-in that forwards requests to your machine, and `ssb` can't receive them yet. Run `ssb deploy` to put the real code back.
+**Functions don't run locally yet.** Dev mode replaces their code with a stand-in that forwards requests to your machine. `ssb` receives them, but answers each with an error. Run `ssb deploy` to put the real code back.
 
 Dev mode needs an AppSync events API that every app in the account and region shares. If there is none, `ssb dev` stops and asks you to run `ssb dev --create-events-api` once.
 
@@ -119,7 +119,7 @@ module.exports = {
 
 ## Develop
 
-`blood test` runs the tests. `src/engine.blood` drives Pulumi, `src/rpc.blood` answers the components, `src/resources.blood` holds the AWS helpers, `src/aws.blood` calls the `aws` CLI, `src/home.blood` stores state, `src/project.blood` loads the app, `src/dev.blood` runs dev mode, `js/build.mjs` runs esbuild, and `js/patch-platform.mjs` applies `ssb`'s fixes to SST's components; re-run `scripts/setup.sh` after changing either.
+`blood test` runs the tests. `src/engine.blood` drives Pulumi, `src/rpc.blood` answers the components, `src/resources.blood` holds the AWS helpers, `src/aws.blood` calls the `aws` CLI, `src/home.blood` stores state, `src/project.blood` loads the app, `src/dev.blood` runs dev mode, `src/events.blood` and `src/packets.blood` connect it to deployed functions, `js/build.mjs` runs esbuild, and `js/patch-platform.mjs` applies `ssb`'s fixes to SST's components; re-run `scripts/setup.sh` after changing either.
 
 All AWS calls go through the `AwsApi` service. Tests provide `AwsApi.Fake` from `src/aws_tests.blood`, an in-memory AWS that can fail any call (`FakeAws.fail_on`) or let another deploy write at a chosen moment (`FakeAws.rival`).
 

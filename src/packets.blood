@@ -1,0 +1,122 @@
+/// What `ssb dev` needs to speak to AppSync Events without a network: signed headers, and
+/// messages cut into packets and put back together.
+namespace ssb
+
+pub struct AwsKeys { pub id: str, pub secret: str, pub token: str }
+
+pub fn aws_keys(answer: std.json.Value) -> AwsKeys {
+    AwsKeys { id: text_at(answer, "AccessKeyId"), secret: text_at(answer, "SecretAccessKey"), token: text_at(answer, "SessionToken") }
+}
+
+/// `2015-08-30T12:36:00Z` as AWS writes it in signatures: `20150830T123600Z`.
+pub fn amz_time(rfc3339: str) -> str {
+    let seconds = rfc3339[0..19].clone()
+    "${seconds.replace("-", "").replace(":", "")}Z"
+}
+
+/// The headers of a POST signed with AWS Signature Version 4, including the ones passed in,
+/// whose names must be lowercase.
+pub fn signed_headers(keys: AwsKeys, host: str, path: str, given: Vec<(str, str)>, body: str, aws_region: str, service: str, time: str) -> Vec<(str, str)> {
+    let headers = given.clone()
+    headers.push(("host", host.clone()))
+    headers.push(("x-amz-date", time.clone()))
+    if !keys.token.is_empty() { headers.push(("x-amz-security-token", keys.token.clone())) }
+    let lines: Vec<str> = []
+    for h in headers { lines.push("${h.0}:${h.1.trim()}") }
+    lines.sort()
+    let names: Vec<str> = []
+    for line in lines { names.push(line[0..line.find(":") ?? 0].clone()) }
+    let signed = std.text.join(names, ";")
+    let canonical = "POST\n$path\n\n${std.text.join(lines, "\n")}\n\n$signed\n${std.enc.hex_str(std.crypto.sha256(body))}"
+    let day = time[0..8].clone()
+    let scope = "$day/$aws_region/$service/aws4_request"
+    let text = "AWS4-HMAC-SHA256\n$time\n$scope\n${std.enc.hex_str(std.crypto.sha256(canonical))}"
+    let by_day = std.crypto.hmac_sha256("AWS4${keys.secret}", day)
+    let by_region = std.crypto.hmac_sha256(by_day, aws_region)
+    let by_service = std.crypto.hmac_sha256(by_region, service)
+    let key = std.crypto.hmac_sha256(by_service, "aws4_request")
+    let signature = std.enc.hex_str(std.crypto.hmac_sha256(key, text))
+    headers.push(("authorization", "AWS4-HMAC-SHA256 Credential=${keys.id}/$scope, SignedHeaders=$signed, Signature=$signature"))
+    headers
+}
+
+/// A message to or from a deployed function.
+pub struct Message {
+    pub kind: u64
+    /// The worker it came from, or `dev`.
+    pub source: str
+    pub id: str
+    pub body: Vec<u8>
+}
+
+/// AppSync takes 240 KB per event, and base64 adds a third.
+const PACKET_BYTES: u64 = 131_072
+
+/// The JSON packets that carry `m`. An empty message still takes one.
+pub fn to_packets(m: Message) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    loop {
+        let end = std.num.min(from + PACKET_BYTES, m.body.len())
+        let last = end == m.body.len()
+        let p = std.json.object()
+        p.push("type", std.json.Value.parse("${m.kind}") ?? .Null)
+        p.push("source", str_value(m.source))
+        p.push("id", str_value(m.id))
+        p.push("index", std.json.Value.parse("${out.len()}") ?? .Null)
+        p.push("data", str_value(std.enc.base64_str(m.body[from..end], .Standard)))
+        p.push("final", .Bool(last))
+        out.push(p.finish().encode())
+        if last { return out }
+        from = end
+    }
+}
+
+/// A message whose packets are still arriving, or one that is complete. `got` only grows, so
+/// repeated packets can't complete a message a second time.
+struct Partial {
+    key: str
+    parts: Vec<Option<Vec<u8>>>
+    got: u64
+    /// How many packets it has, once the final one arrived.
+    total: Option<u64>
+    since: u64
+}
+
+/// Puts messages back together from packets that can come late, twice or out of order.
+pub struct Joiner { open: Vec<Partial> = [] }
+
+const FORGET_AFTER_NS: u64 = 900_000_000_000
+/// More packets than the largest Lambda request needs, so a bad index can't use up memory.
+const MAX_PACKETS: u64 = 256
+
+/// The message that `text` completes, if it does.
+pub fn Joiner.add(mut j: Joiner, text: str, now: u64) -> Option<Message> {
+    let p = std.json.Value.parse(text) ?? return .None
+    let kind = at(p, "type").as_u64() ?? return .None
+    let index = at(p, "index").as_u64() ?? return .None
+    let data = std.enc.base64_decode_vec(text_at(p, "data"), .Standard) catch { _ => return .None }
+    if index >= MAX_PACKETS { return .None }
+    let source = text_at(p, "source")
+    let id = text_at(p, "id")
+    let key = "$kind $source $id"
+
+    let kept: Vec<Partial> = []
+    for one in j.open { if now - one.since < FORGET_AFTER_NS { kept.push(one.clone()) } }
+    let slot = kept.len()
+    for i in 0..kept.len() { if kept[i].key == key { slot = i } }
+    if slot == kept.len() { kept.push(Partial { key, parts: [], got: 0, total: .None, since: now }) }
+    j.open = kept
+
+    while j.open[slot].parts.len() <= index { j.open[slot].parts.push(.None) }
+    if j.open[slot].parts[index] is .Some(_) { return .None }
+    j.open[slot].parts[index] = .Some(data)
+    j.open[slot].got += 1
+    if bool_at(p, "final") { j.open[slot].total = .Some(index + 1) }
+    if j.open[slot].total != .Some(j.open[slot].got) { return .None }
+
+    let body: Vec<u8> = []
+    for part in j.open[slot].parts { if part is .Some(bytes) { body.push_bytes(bytes) } }
+    j.open[slot].parts = []
+    .Some(Message { kind, source, id, body })
+}
