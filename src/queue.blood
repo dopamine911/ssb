@@ -1,0 +1,170 @@
+/// SST's `Queue` component and the function that subscribes to it.
+namespace ssb
+
+const NEW_QUEUE: str = r#"{
+    "$new": "aws.sqs.Queue", "as": "queue", "name": "<name>Queue", "transform": ["args", "transform", "queue"],
+    "args": {
+        "fifoQueue": { "$call": "sst:aws:Queue.is_fifo", "on": { "$get": ["args", "fifo"] } },
+        "contentBasedDeduplication": { "$call": "sst:aws:Queue.deduplicates", "on": { "$get": ["args", "fifo"] } },
+        "visibilityTimeoutSeconds": { "$call": "sst:aws:Queue.timeout", "on": { "$get": ["args", "visibilityTimeout"] } },
+        "delaySeconds": { "$call": "sst:aws:Queue.delay", "on": { "$get": ["args", "delay"] } }
+    },
+    "opts": { "parent": { "$get": ["self"] } }
+}"#
+const REDRIVE: str = r#"{ "$call": "sst:aws:Queue.redrive", "on": { "$get": ["args", "dlq"] } }"#
+
+/// A queue made elsewhere, for `Queue.get`.
+const FOUND_QUEUE: str = r#"{
+    "$read": "aws.sqs.Queue", "as": "queue", "name": "<name>Queue", "id": { "$get": ["args", "queueUrl"] },
+    "opts": { "parent": { "$get": ["self"] } }
+}"#
+
+const QUEUE_LINK: str = r#"{
+    "properties": { "url": { "$get": ["queue", "url"] } },
+    "include": [{ "type": "aws.permission", "actions": ["sqs:*"], "resources": [{ "$get": ["queue", "arn"] }] }]
+}"#
+
+const SUBSCRIBE: str = r#"{
+    "$once": "subscribe",
+    "error": "Cannot subscribe to the \"<name>\" queue multiple times. An SQS Queue can only have one subscriber.",
+    "then": { "$call": "sst:aws:Queue.subscriber", "on": { "name": "<name>", "arn": { "$get": ["queue", "arn"] } } }
+}"#
+
+/// The queue's own provider wins, because the subscriber has to be in the same region.
+const OWN_OPTIONS: str = r#"{ "$merge": [{ "$get": ["given", "opts"] }, { "provider": { "$get": ["opts", "provider"] } }] }"#
+
+const QUEUE_POLICY: str = r#"{
+    "$new": "aws.sqs.QueuePolicy", "name": "<name>",
+    "args": {
+        "queueUrl": { "$call": "sst:aws:Queue.url_of", "on": { "$get": ["given", "arn"] } },
+        "policy": { "$get": ["json"], "of": { "$use": "aws.iam.getPolicyDocumentOutput", "args": [{ "statements": [{
+            "actions": ["sqs:SendMessage"],
+            "resources": [{ "$get": ["given", "arn"] }],
+            "principals": [{ "type": "Service", "identifiers": ["sns.amazonaws.com", "s3.amazonaws.com", "events.amazonaws.com"] }]
+        }] }] } }
+    },
+    "opts": { "$merge": [{ "retainOnDelete": true }, { "$get": ["given", "opts"] }] }
+}"#
+
+/// Region, account and name of the queue `arn` names.
+priv fn queue_arn(arn: str) -> (str, str, str) fails { Fail } {
+    let parts = arn.split(":")
+    if parts.len() < 6 || parts[0] != "arn" || parts[5].is_empty() { fail Fail { message: "The provided ARN \"$arn\" is not an SQS Queue ARN." } }
+    (parts[3].clone(), parts[4].clone(), parts[5].clone())
+}
+
+const SUBSCRIBER: str = r#"{
+    "$new": "sst:aws:QueueLambdaSubscriber", "name": "<name>",
+    "args": { "$merge": [{ "queue": { "arn": "<arn>" }, "subscriber": { "$get": ["given", "subscriber"] } }, { "$get": ["given", "args"] }] }
+}"#
+
+priv fn new_subscriber(name: str, arn: str, opts: str) -> std.json.Value fails { Fail } {
+    let own_name = "${name}Subscriber${logical_name(pretty_hash(arn, 6))}"
+    with_key(expression(fill(SUBSCRIBER, "<arn>", arn), own_name)?, "opts", expression(opts, "")?)
+}
+
+pub fn queue_member(member: str, input: std.json.Value) -> std.json.Value fails { Fail } {
+    let name = text_at(input, "name")
+    match member {
+        "new" => {
+            let args = at(input, "args")
+            if args.get_view("ref") is .Some(_) { return expression(FOUND_QUEUE, name)? }
+            let made = expression(NEW_QUEUE, name)?
+            if at(args, "dlq").is_null() { return made }
+            with_key(made, "args", with_key(at(made, "args"), "redrivePolicy", expression(REDRIVE, name)?))
+        }
+        "arn" => expression(r#"{ "$get": ["queue", "arn"] }"#, name)?
+        "url" => expression(r#"{ "$get": ["queue", "url"] }"#, name)?
+        "nodes" => expression(r#"{ "queue": { "$get": ["queue"] } }"#, name)?
+        "link" => expression(QUEUE_LINK, name)?
+        "subscribe" => expression(SUBSCRIBE, name)?
+        "subscriber" => new_subscriber(name, text_at(input, "arn"), OWN_OPTIONS)?
+        "subscribe_arn" => expression(r#"{ "$call": "sst:aws:Queue.arn_subscriber", "on": { "$get": ["given", "arn"] } }"#, name)?
+        "arn_subscriber" => {
+            let arn = input.as_str() ?? ""
+            let (_, _, queue) = queue_arn(arn)?
+            new_subscriber(logical_name(queue), arn, r#"{ "$get": ["given", "opts"] }"#)?
+        }
+        "policy" => expression(QUEUE_POLICY, text_at(at(input, "given"), "name"))?
+        "url_of" => {
+            let (place, account, queue) = queue_arn(input.as_str() ?? "")?
+            str_value("https://sqs.$place.amazonaws.com/$account/$queue")
+        }
+        // The queue's settings, from the component's once their values are known.
+        "is_fifo" => .Bool(input.is_object() || input.as_bool() == .Some(true))
+        "deduplicates" => .Bool(bool_at(input, "contentBasedDeduplication"))
+        "timeout" => seconds_or(input, 30)?
+        "delay" => seconds_or(input, 0)?
+        "redrive" => {
+            let policy = std.json.object()
+            if input.is_str() {
+                policy.push("deadLetterTargetArn", input)
+                policy.push("maxReceiveCount", number_value(3))
+            } else {
+                for pair in [("deadLetterTargetArn", "queue"), ("maxReceiveCount", "retry")] {
+                    if input.get_view(pair.1) is .Some(_) { policy.push(pair.0, at(input, pair.1)) }
+                }
+            }
+            str_value(policy.finish().encode())
+        }
+        _ => fail Fail { message: "unknown Queue method $member" }
+    }
+}
+
+const SUBSCRIBER_FUNCTION: str = r#"{
+    "$use": "functionBuilder", "as": "fn",
+    "args": [
+        "<name>Function",
+        { "$get": ["args", "subscriber"] },
+        {
+            "description": "Subscribed to <name>",
+            "permissions": [{
+                "actions": ["sqs:ChangeMessageVisibility", "sqs:DeleteMessage", "sqs:GetQueueAttributes", "sqs:GetQueueUrl", "sqs:ReceiveMessage"],
+                "resources": [{ "$get": ["args", "queue", "arn"] }]
+            }]
+        },
+        { "$get": ["args", "transform", "function"] },
+        { "parent": { "$get": ["self"] } }
+    ]
+}"#
+
+const SUBSCRIBER_MAPPING: str = r#"{
+    "$new": "aws.lambda.EventSourceMapping", "as": "mapping", "name": "<name>EventSourceMapping",
+    "transform": ["args", "transform", "eventSourceMapping"],
+    "args": {
+        "functionResponseTypes": { "$call": "sst:aws:QueueLambdaSubscriber.responses", "on": { "$get": ["args", "batch"] } },
+        "batchSize": { "$call": "sst:aws:QueueLambdaSubscriber.batch_size", "on": { "$get": ["args", "batch"] } },
+        "maximumBatchingWindowInSeconds": { "$call": "sst:aws:QueueLambdaSubscriber.window", "on": { "$get": ["args", "batch"] } },
+        "eventSourceArn": { "$get": ["args", "queue", "arn"] },
+        "functionName": { "$get": ["fn", "targetArn"] }
+    },
+    "opts": { "parent": { "$get": ["self"] } }
+}"#
+const FILTERS: str = r#"{ "$call": "sst:aws:QueueLambdaSubscriber.filters", "on": { "$get": ["args", "filters"] } }"#
+
+pub fn queue_subscriber_member(member: str, input: std.json.Value) -> std.json.Value fails { Fail } {
+    match member {
+        "new" => {
+            let name = text_at(input, "name")
+            let mapping = expression(SUBSCRIBER_MAPPING, name)?
+            if !at(at(input, "args"), "filters").is_null() {
+                mapping = with_key(mapping, "args", with_key(at(mapping, "args"), "filterCriteria", expression(FILTERS, name)?))
+            }
+            list_value([expression(SUBSCRIBER_FUNCTION, name)?, mapping])
+        }
+        "function" => expression(r#"{ "$method": "getFunction", "of": { "$get": ["fn"] } }"#, "")?
+        "mapping" => expression(r#"{ "$get": ["mapping"] }"#, "")?
+        "responses" => list_value(if bool_at(input, "partialResponses") { [str_value("ReportBatchItemFailures")] } else { [] })
+        "batch_size" => {
+            let size = at(input, "size")
+            if size.is_null() { number_value(10) } else { size }
+        }
+        "window" => seconds_or(at(input, "window"), 0)?
+        "filters" => {
+            let filters: Vec<std.json.Value> = []
+            for filter in items_of(input) { filters.push(with_key(.Null, "pattern", str_value(filter.encode()))) }
+            with_key(.Null, "filters", list_value(filters))
+        }
+        _ => fail Fail { message: "unknown QueueLambdaSubscriber method $member" }
+    }
+}

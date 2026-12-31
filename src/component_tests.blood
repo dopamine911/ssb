@@ -1,0 +1,72 @@
+/// What Blood's components answer, against values taken from SST's own code.
+namespace ssb
+
+priv fn told(text: str) -> std.json.Value { std.json.Value.parse(text) ?? .Null }
+
+/// A component's answer as text, or its error after "! ".
+priv fn asked_for(method: str, input: str) -> str {
+    try { run_component(method, told(input))?.encode() } catch { Fail { message } => "! $message" }
+}
+
+test "hashes match SST's, which come from rounded numbers" {
+    assert pretty_hash("arn:aws:sqs:us-east-2:123456789012:shop-dev-OrdersQueue-abcdefhk", 6) == "bbxzfe"
+    assert pretty_hash("q2", 6) == "xeckzk"
+    // The exact calculation differs from SST's here.
+    assert pretty_hash("q1", 16) == "sxzrstmzhxhafkod"
+    assert pretty_hash("", 16) == "bbocuxsfeemnrubb"
+    assert logical_name("my-queue_1") == "Myqueue1" && logical_name("") == ""
+}
+
+test "queue settings follow SST's defaults" {
+    assert asked_for("sst:aws:Queue.is_fifo", "null") == "false" && asked_for("sst:aws:Queue.is_fifo", "false") == "false"
+    assert asked_for("sst:aws:Queue.is_fifo", "true") == "true" && asked_for("sst:aws:Queue.is_fifo", "{}") == "true"
+    assert asked_for("sst:aws:Queue.deduplicates", "true") == "false"
+    assert asked_for("sst:aws:Queue.deduplicates", r#"{"contentBasedDeduplication":true}"#) == "true"
+    assert asked_for("sst:aws:Queue.timeout", "null") == "30" && asked_for("sst:aws:Queue.delay", "null") == "0"
+    assert asked_for("sst:aws:Queue.timeout", "\"1 hour\"") == "3600" && asked_for("sst:aws:Queue.delay", "\"2 minutes\"") == "120"
+    assert asked_for("sst:aws:Queue.delay", "\"soon\"") == "! Invalid duration soon"
+}
+
+test "a dead-letter queue is written the way SST writes it" {
+    assert told(asked_for("sst:aws:Queue.redrive", "\"arn:q\"")).as_str() == .Some(r#"{"deadLetterTargetArn":"arn:q","maxReceiveCount":3}"#)
+    assert told(asked_for("sst:aws:Queue.redrive", r#"{"retry":5,"queue":"arn:q"}"#)).as_str() == .Some(r#"{"deadLetterTargetArn":"arn:q","maxReceiveCount":5}"#)
+    // Without one there is no setting at all, so a queue that has none doesn't change.
+    assert !asked_for("sst:aws:Queue.new", r#"{"name":"Q","args":{}}"#).contains("redrivePolicy")
+    assert asked_for("sst:aws:Queue.new", r#"{"name":"Q","args":{"dlq":{"$live":true}}}"#).contains("redrivePolicy")
+}
+
+test "Queue.get looks a queue up instead of creating one" {
+    let found = told(asked_for("sst:aws:Queue.new", r#"{"name":"Old","args":{"ref":true,"queueUrl":"u"}}"#))
+    assert text_at(found, "$$read") == "aws.sqs.Queue" && text_at(found, "name") == "OldQueue"
+    assert found.get_view("$$new") is .None
+}
+
+test "a subscriber is named after the queue's ARN" {
+    let arn = "arn:aws:sqs:us-east-2:123456789012:shop-dev-OrdersQueue-abcdefhk"
+    let own = told(asked_for("sst:aws:Queue.subscriber", "{\"name\":\"Orders\",\"arn\":\"$arn\"}"))
+    assert text_at(own, "name") == "OrdersSubscriberBbxzfe"
+    assert own.encode().contains("\"provider\"")
+    let other = told(asked_for("sst:aws:Queue.arn_subscriber", "\"$arn\""))
+    assert text_at(other, "name") == "ShopdevOrdersQueueabcdefhkSubscriberBbxzfe"
+    assert !other.encode().contains("\"provider\"")
+    assert asked_for("sst:aws:Queue.arn_subscriber", "\"queue\"") == "! The provided ARN \"queue\" is not an SQS Queue ARN."
+    assert asked_for("sst:aws:Queue.url_of", "\"$arn\"") == "\"https://sqs.us-east-2.amazonaws.com/123456789012/shop-dev-OrdersQueue-abcdefhk\""
+}
+
+test "a batch and filters become the mapping's settings" {
+    let sub = "sst:aws:QueueLambdaSubscriber"
+    assert asked_for("$sub.batch_size", "null") == "10" && asked_for("$sub.batch_size", r#"{"size":1}"#) == "1"
+    assert asked_for("$sub.window", "null") == "0" && asked_for("$sub.window", r#"{"window":"20 seconds"}"#) == "20"
+    assert asked_for("$sub.responses", "null") == "[]" && asked_for("$sub.responses", r#"{"partialResponses":true}"#) == r#"["ReportBatchItemFailures"]"#
+    // A filter is the user's, so it is passed on as text and never read as an expression.
+    let filters = told(asked_for("$sub.filters", r#"[{"body":{"$get":["x"],"n":[1,1.5,"é"]}}]"#))
+    assert text_at(items_of(at(filters, "filters"))[0], "pattern") == r#"{"body":{"$get":["x"],"n":[1,1.5,"é"]}}"#
+    assert !asked_for("$sub.new", r#"{"name":"S","args":{}}"#).contains("filterCriteria")
+    assert asked_for("$sub.new", r#"{"name":"S","args":{"filters":[]}}"#).contains("filterCriteria")
+}
+
+test "a name can't change what is described" {
+    let made = told(asked_for("sst:aws:Queue.new", r#"{"name":"a\",\"b\":\"","args":{}}"#))
+    assert text_at(made, "name") == "a\",\"b\":\"Queue"
+    assert asked_for("sst:aws:Topic.new", "{}") == "! unknown component method sst:aws:Topic.new"
+}

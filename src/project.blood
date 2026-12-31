@@ -37,7 +37,7 @@ pub struct Session {
 }
 
 /// The revision of ssb's fixes to SST's components and of js/build.mjs, as in scripts/setup.sh.
-const PLATFORM_REVISION: str = "2"
+const PLATFORM_REVISION: str = "3"
 
 /// Whether a copy of SST's components has the fixes this ssb expects. SST's own copies have none.
 pub fn has_fixes(platform: str) -> bool needs { std.sys.Fs } fails { Fail } {

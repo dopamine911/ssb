@@ -391,6 +391,8 @@ priv fn drive(s: Session, w: Workdir, args: Vec<str>, input: RunInput, update: U
     let p = s.project.clone()
     let env = w.env.clone()
     env_set(mut env, "SST_SERVER", "http://127.0.0.1:$bound")
+    // Components written in Blood run this program again.
+    env_set(mut env, "SSB_BINARY", std.sys.Fs.resolve("/proc/self/exe") catch { e => fail io_fail("could not find ssb's own program", e) })
     let stderr_path = "${p.work}/log/pulumi.err.log"
     write_text(w.events, "")?
     let cmd = std.sys.Command { args: args.clone(), cwd: w.path.clone(), env: .Some(env), ..std.sys.command(pulumi_path(p)) }

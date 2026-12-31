@@ -10,7 +10,7 @@ SST_VERSION=4.9.3
 SST_COMMIT=4e3f525776a7fe650385339aca1150045a214dc8
 PULUMI_VERSION=v3.215.0
 ESBUILD_VERSION=0.27.2
-PLATFORM_REVISION=2
+PLATFORM_REVISION=3
 
 here=$(cd "$(dirname "$0")/.." && pwd)
 data=${SSB_DATA:-${XDG_DATA_HOME:-$HOME/.local/share}/ssb}/$SST_VERSION
@@ -47,6 +47,8 @@ if ! grep -qF "$ordered" "$component"; then
   [ "$(grep -cF "$ordered" "$work/function.ts")" = 6 ] || { echo "SST's Function component doesn't look as expected; not changing it" >&2; exit 1; }
   cp "$work/function.ts" "$component"
 fi
+# Components written in Blood keep only their types and documentation in TypeScript.
+cp -R "$here/components/." "$data/platform/src/components/"
 # Last: ssb checks this revision, which covers the tools and the components.
 printf %s "$PLATFORM_REVISION" > "$data/platform/ssb-revision"
 

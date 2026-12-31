@@ -1,6 +1,6 @@
 # ssb
 
-[SST](https://sst.dev)'s CLI and engine, rewritten in [Blood](https://blood-lang.org). It runs an existing `sst.config.ts` on SST 4.9.3's own TypeScript components and Pulumi, and shares state, locks and secrets with the official `sst`.
+[SST](https://sst.dev)'s CLI and engine, rewritten in [Blood](https://blood-lang.org). It runs an existing `sst.config.ts` on SST 4.9.3's components and Pulumi, and shares state, locks and secrets with the official `sst`.
 
 > [!WARNING]
 > Experimental. Blood is pre-alpha, and its AES-GCM, which encrypts your secrets here, is unaudited. Don't use this for production stages.
@@ -124,7 +124,13 @@ module.exports = {
 
 ## Develop
 
-`blood test` runs the tests. `src/engine.blood` drives Pulumi, `src/rpc.blood` answers the components, `src/resources.blood` holds the AWS helpers, `src/aws.blood` calls the `aws` CLI, `src/home.blood` stores state, `src/project.blood` loads the app, `src/dev.blood` runs dev mode, `src/events.blood` and `src/packets.blood` connect it to deployed functions, `src/local.blood` and `src/local_run.blood` run them on this machine, and `js/build.mjs` runs esbuild. `scripts/setup.sh` also applies `ssb`'s fix to SST's components. After changing that fix or `js/build.mjs`, raise the revision in `scripts/setup.sh` and `src/project.blood`, and run setup again.
+### Components in Blood
+
+SST's components are moving from TypeScript to Blood one at a time. So far `Queue` and its subscriber have; the others still run SST's own code.
+
+A component in Blood describes what to create: resources, their settings, and what each setting comes from. `src/component.blood` picks the component, `src/queue.blood` is an example, and `components/blood.ts` carries descriptions out with Pulumi's SDK. It knows no particular component. The TypeScript class keeps only its types and documentation, for `sst.config.ts`.
+
+`blood test` runs the tests. `src/engine.blood` drives Pulumi, `src/rpc.blood` answers the components, `src/resources.blood` holds the AWS helpers, `src/aws.blood` calls the `aws` CLI, `src/home.blood` stores state, `src/project.blood` loads the app, `src/dev.blood` runs dev mode, `src/events.blood` and `src/packets.blood` connect it to deployed functions, `src/local.blood` and `src/local_run.blood` run them on this machine, and `js/build.mjs` runs esbuild. `scripts/setup.sh` also installs `components/` and applies `ssb`'s fix to SST's components. After changing any of these or `js/build.mjs`, raise the revision in `scripts/setup.sh` and `src/project.blood`, and run setup again.
 
 All AWS calls go through the `AwsApi` service. Tests provide `AwsApi.Fake` from `src/aws_tests.blood`, an in-memory AWS that can fail any call (`FakeAws.fail_on`) or let another deploy write at a chosen moment (`FakeAws.rival`).
 
