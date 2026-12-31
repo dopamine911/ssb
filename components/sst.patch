@@ -1,0 +1,127 @@
+--- a/src/components/aws/queue.ts
++++ b/src/components/aws/queue.ts
+@@ -1,11 +1,10 @@
+ import {
+   ComponentResourceOptions,
+-  all,
+   output,
+-  jsonStringify,
+   Output,
+ } from "@pulumi/pulumi";
+-import { Component, Transform, transform } from "../component";
++import { createInBlood } from "../blood";
++import { Component, Transform } from "../component";
+ import { Link } from "../link";
+ import type { Input } from "../input";
+ import { FunctionArgs, FunctionArn } from "./function.js";
+@@ -14,7 +13,7 @@
+ import { parseQueueArn } from "./helpers/arn";
+ import { QueueLambdaSubscriber } from "./queue-lambda-subscriber";
+ import { iam, lambda, sqs } from "@pulumi/aws";
+-import { DurationHours, DurationMinutes, toSeconds } from "../duration";
++import { DurationHours, DurationMinutes } from "../duration";
+ import { permission } from "./permission.js";
+ 
+ export interface QueueArgs {
+@@ -374,13 +373,22 @@
+       return;
+     }
+ 
+-    const fifo = normalizeFifo();
+-    const dlq = normalizeDlq();
+-    const visibilityTimeout = output(args?.visibilityTimeout ?? "30 seconds");
+-    const delay = output(args?.delay ?? "0 seconds");
++    this.queue = createInBlood(
++      "Component.Queue",
++      sqs.Queue,
++      this,
++      name,
++      `${name}Queue`,
++      {
++        fifo: args.fifo,
++        delay: args.delay,
++        visibilityTimeout: args.visibilityTimeout,
++        dlq: args.dlq,
++      },
++      args.transform?.queue,
++      opts,
++    );
+ 
+-    this.queue = createQueue();
+-
+     function reference() {
+       const ref = args as QueueRef;
+       const queue = sqs.Queue.get(`${name}Queue`, ref.queueUrl, undefined, {
+@@ -389,54 +397,6 @@
+ 
+       return { queue };
+     }
+-
+-    function normalizeFifo() {
+-      return output(args?.fifo).apply((v) => {
+-        if (!v) return false;
+-        if (v === true)
+-          return {
+-            contentBasedDeduplication: false,
+-          };
+-
+-        return {
+-          contentBasedDeduplication: v.contentBasedDeduplication ?? false,
+-        };
+-      });
+-    }
+-
+-    function normalizeDlq() {
+-      if (args?.dlq === undefined) return;
+-
+-      return output(args?.dlq).apply((v) =>
+-        typeof v === "string" ? { queue: v, retry: 3 } : v,
+-      );
+-    }
+-
+-    function createQueue() {
+-      return new sqs.Queue(
+-        ...transform(
+-          args?.transform?.queue,
+-          `${name}Queue`,
+-          {
+-            fifoQueue: fifo.apply((v) => v !== false),
+-            contentBasedDeduplication: fifo.apply((v) =>
+-              v === false ? false : v.contentBasedDeduplication,
+-            ),
+-            visibilityTimeoutSeconds: visibilityTimeout.apply((v) =>
+-              toSeconds(v),
+-            ),
+-            delaySeconds: delay.apply((v) => toSeconds(v)),
+-            redrivePolicy:
+-              dlq &&
+-              jsonStringify({
+-                deadLetterTargetArn: dlq.queue,
+-                maxReceiveCount: dlq.retry,
+-              }),
+-          },
+-          { parent: self },
+-        ),
+-      );
+-    }
+   }
+ 
+   /**
+--- a/src/components/component.ts
++++ b/src/components/component.ts
+@@ -10,6 +10,7 @@
+   Output,
+ } from "@pulumi/pulumi";
+ import { prefixName, physicalName } from "./naming.js";
++import { transformed } from "./blood";
+ import { VisibleError } from "./error.js";
+ import path from "path";
+ import { statSync } from "fs";
+@@ -468,6 +469,7 @@
+     });
+     return;
+   }
++  transformed.add(type);
+   runtime.registerStackTransformation((input) => {
+     if (input.type !== type) return;
+     cb(input.props as any, input.opts as any, input.name);

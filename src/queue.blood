@@ -1,0 +1,147 @@
+/// SST's `Queue` component.
+namespace ssb
+
+/// What a component's settings come wrapped in: unknown until deployed, or secret.
+enum Wrapped { Plain, Unknown, Secret }
+
+/// Takes `v` out of its wrapping. An object or list that holds a wrapped value is wrapped itself.
+priv fn unwrap(v: std.json.Value) -> (Wrapped, std.json.Value) {
+    if v.as_str() is .Some(text) { return (if text == UNKNOWN { .Unknown } else { .Plain }, v.clone()) }
+    if !v.is_object() { return (.Plain, v.clone()) }
+    if text_at(v, SIGNATURE) == SECRET_VALUE {
+        let (inner, plain) = unwrap(at(v, "value"))
+        return (if inner is .Unknown { .Unknown } else { .Secret }, plain)
+    }
+    let out = std.json.object()
+    let worst: Wrapped = .Plain
+    for key in keys_of(v) {
+        let (inner, plain) = unwrap(at(v, key))
+        out.push(key, plain)
+        if inner is .Unknown { worst = .Unknown } else if inner is .Secret && worst is .Plain { worst = .Secret }
+    }
+    (worst, out.finish())
+}
+
+priv fn rewrap(how: Wrapped, v: std.json.Value) -> std.json.Value {
+    match how {
+        .Plain => v.clone()
+        .Unknown => str_value(UNKNOWN)
+        .Secret => with_key(with_key(.Null, SIGNATURE, str_value(SECRET_VALUE)), "value", v)
+    }
+}
+
+priv fn number(n: u64) -> std.json.Value { std.json.Value.parse("$n") ?? .Null }
+
+/// "5 minutes" as seconds.
+pub fn to_seconds(duration: str) -> u64 fails { Fail } {
+    let space = duration.find(" ") ?? fail Fail { message: "Invalid duration $duration" }
+    let count = std.num.parse_u64(duration[0..space].clone()) ?? fail Fail { message: "Invalid duration $duration" }
+    let unit = std.text.ascii_lower_str(duration[space + 1..duration.len()].clone())
+    let units: Vec<(str, u64)> = [("second", 1), ("minute", 60), ("hour", 3600), ("day", 86400)]
+    for pair in units { if unit.starts_with(pair.0) { return count * pair.1 } }
+    fail Fail { message: "Invalid duration $duration" }
+}
+
+priv fn seconds_of(setting: std.json.Value, fallback: str) -> std.json.Value fails { Fail } {
+    let (how, v) = unwrap(if setting.is_null() { str_value(fallback) } else { setting.clone() })
+    if how is .Unknown { return str_value(UNKNOWN) }
+    rewrap(how, number(to_seconds(v.as_str() ?? "")?))
+}
+
+/// The SQS queue's settings, from the component's.
+pub fn queue_inputs(args: std.json.Value) -> std.json.Value fails { Fail } {
+    let out = std.json.object()
+    let (how, fifo) = unwrap(at(args, "fifo"))
+    let on = fifo.is_object() || fifo.as_bool() == .Some(true)
+    out.push("fifoQueue", rewrap(how, .Bool(on)))
+    out.push("contentBasedDeduplication", rewrap(how, .Bool(bool_at(fifo, "contentBasedDeduplication"))))
+    out.push("visibilityTimeoutSeconds", seconds_of(at(args, "visibilityTimeout"), "30 seconds")?)
+    out.push("delaySeconds", seconds_of(at(args, "delay"), "0 seconds")?)
+    let (dlq_how, dlq) = unwrap(at(args, "dlq"))
+    if !dlq.is_null() {
+        let policy = std.json.object()
+        policy.push("deadLetterTargetArn", if dlq.is_str() { dlq.clone() } else { at(dlq, "queue") })
+        policy.push("maxReceiveCount", if dlq.is_str() { number(3) } else { at(dlq, "retry") })
+        out.push("redrivePolicy", rewrap(dlq_how, str_value(policy.finish().encode())))
+    }
+    out.finish()
+}
+
+/// Which component setting each of the queue's settings comes from.
+const SOURCES: [(str, str); 5] = [
+    ("fifoQueue", "fifo"), ("contentBasedDeduplication", "fifo"), ("visibilityTimeoutSeconds", "visibilityTimeout"),
+    ("delaySeconds", "delay"), ("redrivePolicy", "dlq"),
+]
+
+priv fn cut(text: str, most: u64) -> str { text[0..std.num.min(text.len(), most)].clone() }
+
+/// `app-stage-name`, cut to fit `max` characters. The app goes first, then the stage.
+pub fn prefix_name(max: u64, app: str, stage: str, name: str) -> str {
+    let plain = ""
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') { plain.push(name[i..i + 1]) }
+    }
+    if plain.len() + 1 >= max { return cut(plain, max) }
+    if plain.len() + stage.len() + 2 >= max { return "${cut(stage, max - plain.len() - 1)}-$plain" }
+    "${cut(app, max - stage.len() - plain.len() - 2)}-$stage-$plain"
+}
+
+const NAME_LETTERS: str = "abcdefhkmnorstuvwxz"
+
+/// A new name for a resource. One that exists keeps the name it has.
+priv fn physical_name(max: u64, app: str, stage: str, name: str, suffix: str) -> str needs { std.sys.Random } fails { Fail } {
+    let random = ""
+    for b in random_bytes(8)? {
+        let i = b.to_u64() % NAME_LETTERS.len()
+        random.push(NAME_LETTERS[i..i + 1])
+    }
+    "${prefix_name(max - 9 - suffix.len(), app, stage, name)}-$random$suffix"
+}
+
+priv fn urns_at(v: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in items_of(at(v, key)) { out.push(item.as_str() ?? "") }
+    out
+}
+
+/// The registration for a `Queue`, except for the names only the engine knows.
+pub fn queue_registration(input: std.json.Value) -> Registration needs { std.sys.Random } fails { Fail } {
+    let name = "${text_at(input, "name")}Queue"
+    let inputs = queue_inputs(at(input, "args"))?
+    let from = at(input, "from")
+    let came_from: Vec<(str, Vec<str>)> = []
+    let own = at(input, "transform")
+    for pair in SOURCES {
+        if inputs.get_view(pair.0) is .Some(_) && own.get_view(pair.0) is .None { came_from.push((pair.0.clone(), urns_at(from, pair.1))) }
+    }
+    for key in keys_of(own) {
+        inputs = with_key(inputs, key, at(own, key))
+        came_from.push((key.clone(), urns_at(at(input, "transformFrom"), key)))
+    }
+    let ignore: Vec<str> = []
+    if text_at(inputs, "name").is_empty() && !at(inputs, "name").is_object() {
+        let (how, fifo) = unwrap(at(inputs, "fifoQueue"))
+        let suffix = if fifo.as_bool() == .Some(true) { ".fifo" } else { "" }
+        let made = physical_name(80, text_at(input, "app"), text_at(input, "stage"), name, suffix)?
+        inputs = with_key(inputs, "name", rewrap(how, str_value(made)))
+        came_from.push(("name", if own.get_view("fifoQueue") is .Some(_) { urns_at(at(input, "transformFrom"), "fifoQueue") } else { urns_at(from, "fifo") }))
+        ignore.push("name")
+    }
+    Registration {
+        kind: "aws:sqs/queue:Queue", name, parent: text_at(input, "parent"), inputs, came_from,
+        provider: text_at(input, "provider"), version: text_at(input, "version"), ignore_changes: ignore,
+        protect: at(input, "protect").as_bool(), retain: at(input, "retainOnDelete").as_bool(),
+    }
+}
+
+/// Creates the queue of the `Queue` component that `input` describes.
+pub fn create_queue(input: std.json.Value) -> std.json.Value
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Fail }
+{
+    let made = register_resource(text_at(input, "monitor"), queue_registration(input)?)?
+    let answer = std.json.object()
+    answer.push("urn", str_value(made.urn))
+    answer.push("read", str_value(std.enc.base64_str(encode_read_back(made), .Standard)))
+    answer.finish()
+}

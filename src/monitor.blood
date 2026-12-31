@@ -1,0 +1,150 @@
+/// Registers resources with a running Pulumi over gRPC, as its SDKs do.
+namespace ssb
+
+/// Pulumi's stand-in for a value it only knows after deploying.
+pub const UNKNOWN: str = "04da6b54-80e4-46f7-96ec-b56ff0331ba9"
+/// The member that marks an object as something other than plain data, and its value for a secret.
+pub const SIGNATURE: str = "4dabf18193072939515e22adb298388d"
+pub const SECRET_VALUE: str = "1b47061264138c4ac30d75fd1eb44270"
+
+pub struct Registration {
+    pub kind: str
+    pub name: str
+    /// The URN of the component it belongs to.
+    pub parent: str
+    pub inputs: std.json.Value
+    /// The resources each input's value came from.
+    pub came_from: Vec<(str, Vec<str>)>
+    /// `urn::id` of an explicit provider, or `""` for the default one of this `version`.
+    pub provider: str
+    pub version: str
+    pub ignore_changes: Vec<str>
+    pub protect: Option<bool>
+    pub retain: Option<bool>
+}
+
+/// A `google.protobuf.Value`.
+priv fn encode_value(v: std.json.Value) -> Vec<u8> {
+    let w = proto.Writer.new()
+    match v {
+        .Null => w.present_enum_i32(1, 0)
+        .Bool { value } => w.present_bool(4, value)
+        .Number { .. } => w.present_double(2, v.as_f64() ?? 0.0)
+        .Str { value } => w.present_string(3, value)
+        .Object { .. } => w.message(5, encode_struct(v))
+        .List { items } => {
+            let list = proto.Writer.new()
+            for i in 0..items.len() { list.message(1, encode_value(items[i])) }
+            w.message(6, list.finish())
+        }
+    }
+    w.finish()
+}
+
+/// A `google.protobuf.Struct`.
+priv fn encode_struct(v: std.json.Value) -> Vec<u8> {
+    let w = proto.Writer.new()
+    for key in keys_of(v) {
+        let entry = proto.Writer.new()
+        entry.present_string(1, key)
+        entry.message(2, encode_value(at(v, key)))
+        w.message(1, entry.finish())
+    }
+    w.finish()
+}
+
+/// A `pulumirpc.RegisterResourceRequest`. The numbers are the fields' in Pulumi's resource.proto.
+pub fn encode_registration(r: Registration) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, r.kind)
+    w.string(2, r.name)
+    w.string(3, r.parent)
+    w.bool(4, true)
+    w.message(5, encode_struct(r.inputs))
+    if r.protect is .Some(protect) { w.present_bool(6, protect) }
+    let all: Vec<str> = []
+    for pair in r.came_from { for urn in pair.1 { if !all.contains(urn) { all.push(urn.clone()) } } }
+    for urn in all { w.present_string(7, urn) }
+    w.string(8, r.provider)
+    for pair in r.came_from {
+        let urns = proto.Writer.new()
+        for urn in pair.1 { urns.present_string(1, urn) }
+        let entry = proto.Writer.new()
+        entry.present_string(1, pair.0)
+        entry.message(2, urns.finish())
+        w.message(9, entry.finish())
+    }
+    w.string(11, r.version)
+    for path in r.ignore_changes { w.present_string(12, path) }
+    // Secrets, partly known values, resource references, and whether the result is reported.
+    w.bool(13, true)
+    w.bool(19, true)
+    w.bool(21, true)
+    if r.retain is .Some(retain) { w.present_bool(25, retain) }
+    w.bool(28, true)
+    w.bool(32, true)
+    w.finish()
+}
+
+/// A resource Pulumi registered. `state` is an encoded `google.protobuf.Struct`.
+pub struct Registered { pub urn: str, pub id: str, pub state: Vec<u8> }
+
+/// Reads a `pulumirpc.RegisterResourceResponse`.
+pub fn decode_registered(data: Vec<u8>) -> Registered fails { Fail } {
+    let out = Registered { urn: "", id: "", state: [] }
+    let result: i32 = 0
+    try {
+        let r = proto.Reader.new(data, proto.Options.standard())?
+        while r.next(data)? is .Some(f) {
+            match f.number() {
+                1 => { out.urn = r.string(data, f)? }
+                2 => { out.id = r.string(data, f)? }
+                3 => { out.state = r.bytes(data, f)? }
+                7 => { result = r.enum_i32(data, f)? }
+                _ => {}
+            }
+        }
+    } catch { _ => fail Fail { message: "Pulumi's answer could not be read" } }
+    if result != 0 || out.urn.is_empty() { fail Fail { message: "Pulumi did not deploy the resource" } }
+    out
+}
+
+/// The `pulumirpc.InvokeResponse` Pulumi gives when its SDK reads `r` back by its URN.
+pub fn encode_read_back(r: Registered) -> Vec<u8> {
+    let fields = proto.Writer.new()
+    let state = proto.Writer.new()
+    state.message(5, r.state)
+    for pair in [("urn", encode_value(str_value(r.urn))), ("id", encode_value(str_value(r.id))), ("state", state.finish())] {
+        let entry = proto.Writer.new()
+        entry.present_string(1, pair.0)
+        entry.message(2, pair.1)
+        fields.message(1, entry.finish())
+    }
+    let w = proto.Writer.new()
+    w.message(1, fields.finish())
+    w.finish()
+}
+
+/// Registers `r` with the Pulumi at `address`, and waits until it is deployed.
+pub fn register_resource(address: str, r: Registration) -> Registered
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Fail }
+{
+    let colon = address.find(":") ?? fail Fail { message: "bad Pulumi address $address" }
+    let port = std.num.parse_u64(address[colon + 1..address.len()].clone()) ?? 0
+    if address[0..colon] != "127.0.0.1" || port == 0 || port > 65535 { fail Fail { message: "bad Pulumi address $address" } }
+    let request = encode_registration(r)
+    // Only ever this machine, so there is no name to look up and nothing to encrypt.
+    let answer: Result<Vec<u8>, grpc.Status> = provide { tls.Disabled, http.LiteralLookup } {
+        try {
+            let config = grpc.ChannelConfig.cleartext("127.0.0.1", port.to_u16())?
+            let channel = grpc.Channel.open(config.with_private_ips().without_default_timeout())?
+            defer channel.close()
+            let reply = grpc.Channel.unary(mut channel, "/pulumirpc.ResourceMonitor/RegisterResource", request, grpc.CallOptions.default())?
+            reply.payload
+        }
+    }
+    match answer {
+        .Ok(data) => decode_registered(data)?
+        .Err(status) => fail Fail { message: "failed to register new resource ${r.name} [${r.kind}]: ${status.message}" }
+    }
+}

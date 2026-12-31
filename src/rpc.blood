@@ -44,7 +44,7 @@ priv fn rust_permit() -> std.sync.Semaphore { std.sync.Semaphore.new(1) }
 priv fn no_regions() -> std.sync.Mutex<Map<str, str>> { std.sync.Mutex.new(Map.new<str, str>()) }
 
 pub layer RpcWorker(ctx: RpcContext): http.WorkerHandler
-    needs { AwsApi, LocalFunctions, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    needs { AwsApi, LocalFunctions, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Poll }
 {
     let functions: std.sync.Semaphore = function_permits(ctx)
     let commands: std.sync.Semaphore = command_permits(ctx)
@@ -75,6 +75,7 @@ pub layer RpcWorker(ctx: RpcContext): http.WorkerHandler
                 let _ = LocalFunctions.add_target(input)
                 .Ok(.Bool(true))
             }
+            "Component.Queue" => try create_queue(input)
             _ => try aws_resource(ctx, method, input)
         }
         let out = std.json.object()
