@@ -166,13 +166,20 @@ pub fn LocalState.ended(mut s: LocalState, worker: str, epoch: u64) -> bool {
     s.give_up(worker, "The function's process ended before it answered.")
     if !kept.is_empty() {
         s.workers[i].waiting = kept
-        s.workers[i].epoch += 1
+        s.replace(i)
         return owed
     }
     let left: Vec<LocalWorker> = []
     for w in s.workers { if w.id != worker { left.push(w.clone()) } }
     s.workers = left
     owed
+}
+
+/// Asks for a new process. The old one's open call for work is cancelled too: it would take the
+/// next request and lose it, since nobody reads its answer anymore.
+priv fn LocalState.replace(mut s: LocalState, i: u64) {
+    s.workers[i].epoch += 1
+    s.workers[i].turn += 1
 }
 
 /// Replaces the processes of a function whose code changed.
@@ -184,6 +191,6 @@ pub fn LocalState.restart(mut s: LocalState, function: str) {
             s.workers[i].busy = ""
             s.post(s.workers[i].id.clone(), ANSWER_ERROR, busy, error_body("LocalError", "The function was changed while it answered."))
         }
-        s.workers[i].epoch += 1
+        s.replace(i)
     }
 }

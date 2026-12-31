@@ -92,6 +92,22 @@ test "a code change replaces that function's processes only" {
     assert !s.answer("w", "r1", false, [])
 }
 
+test "a request that comes while a process is replaced waits for the new one" {
+    let s = LocalState {}
+    s.receive(started("w"), "f")
+    let old = s.ask("w", 1) ?? 0
+    s.restart("Api")
+    s.receive(asked("w", "r1"), "f")
+    assert took(s.take("w", old)) == "outdated"
+    let new = s.ask("w", 2) ?? 0
+    assert took(s.take("w", new)) == "r1"
+    s.receive(asked("w", "r2"), "f")
+    assert s.ended("w", 2)
+    assert took(s.take("w", new)) == "outdated"
+    let last = s.ask("w", 3) ?? 0
+    assert took(s.take("w", last)) == "r2"
+}
+
 test "a failed build answers everyone who waits" {
     let s = LocalState {}
     s.receive(started("w"), "f")
@@ -110,6 +126,40 @@ test "a local process gets the function's environment and its own way to start" 
     let env = local_env(["GREETING=hi", "PATH=/lambda", "AWS_LAMBDA_RUNTIME_API=old"], ["PATH=/bin", "HOME=/me", "SECRET=x"], "127.0.0.1:9/s/w/1")
     assert env.contains("GREETING=hi") && env.contains("PATH=/bin") && env.contains("AWS_LAMBDA_RUNTIME_API=127.0.0.1:9/s/w/1")
     assert !env.contains("PATH=/lambda") && !env.contains("SECRET=x") && !env.contains("AWS_LAMBDA_RUNTIME_API=old")
+    // Rust's Lambda library panics without a memory size.
+    assert env.any({ e => e.starts_with("AWS_LAMBDA_FUNCTION_MEMORY_SIZE=") })
+}
+
+test "each language is started its own way" {
+    let (node, node_args, node_api) = launch("nodejs22.x", "/d", "/o", "bundle.handler", "w", "h/p")
+    assert node == "node" && node_args.contains("/o/bundle.handler") && node_api == "h/p"
+    let (uv, args, _) = launch("python3.11", "/d", "/o", "functions/v1/api.handler", "w", "h/p")
+    assert uv == "uv" && args.contains("3.11") && args.contains("functions.v1.api.handler")
+    let (go, _, go_api) = launch("go", "/d", "/o", "bootstrap", "w", "h/p")
+    let (rust, _, rust_api) = launch("rust", "/d", "/o", "bootstrap", "w", "h/p")
+    assert go == "/o/bootstrap" && go_api == "h/p" && rust == go && rust_api == "http://h/p"
+}
+
+test "the program is taken from Cargo's messages" {
+    let said = "{\"reason\":\"compiler-artifact\",\"executable\":null}\n{\"reason\":\"compiler-artifact\",\"executable\":\"/ws/target/debug/api\"}\n{\"reason\":\"build-finished\",\"success\":true}\n"
+    assert cargo_program(said) == "/ws/target/debug/api" && cargo_program("") == ""
+}
+
+test "sources are watched in the right folder, without build output" {
+    provide { std.sys.MemFs } {
+        for folder in ["/app/api/cmd/web", "/app/ws/crates/a/src", "/app/ws/target/debug", "/app/.venv", "/app/py"] { make_dirs(folder)? }
+        for file in ["/app/api/go.mod", "/app/api/cmd/web/main.go", "/app/api/notes.txt", "/app/ws/Cargo.toml", "/app/ws/Cargo.lock", "/app/ws/crates/a/Cargo.toml", "/app/ws/crates/a/src/main.rs", "/app/ws/target/debug/gen.rs", "/app/.venv/x.py", "/app/py/a.py", "/app/pyproject.toml"] { write_text(file, "x")? }
+        let go = source_tree("/app", "go", "api/cmd/web") ?? fail Fail { message: "no tree" }
+        assert source_files(go) == ["/app/api/cmd/web/main.go", "/app/api/go.mod"]
+        let rust = source_tree("/app", "rust", "ws/crates/a/.a") ?? fail Fail { message: "no tree" }
+        assert source_files(rust) == ["/app/ws/Cargo.lock", "/app/ws/Cargo.toml", "/app/ws/crates/a/Cargo.toml", "/app/ws/crates/a/src/main.rs"]
+        let python = source_tree("/app", "python3.12", "py/a.handler") ?? fail Fail { message: "no tree" }
+        assert source_files(python) == ["/app/py/a.py", "/app/pyproject.toml"]
+        let before = stamps(source_files(python))
+        write_text("/app/py/new.py", "x")?
+        assert stamps(source_files(python)) != before
+        assert source_tree("/app", "nodejs22.x", "a.handler") is .None
+    }
 }
 
 test "only a changed function is built again" {

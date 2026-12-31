@@ -64,7 +64,8 @@ pub fn dockerfile_for(text: str, version: str) -> str fails { Fail } {
 
 /// Builds a Python handler into `out` and returns the handler Lambda should call.
 /// For a container, `out` gets a Dockerfile, which installs the dependencies itself.
-pub fn build_python(ctx: RpcContext, runtime: str, props: std.json.Value, container: bool, handler: str, out: str) -> str
+/// When `here`, the dependencies are the ones for this machine.
+pub fn build_python(ctx: RpcContext, runtime: str, props: std.json.Value, container: bool, handler: str, out: str, here: bool) -> str
     needs { std.sys.Process, std.sys.Fs } fails { Fail }
 {
     let (base, name) = split_handler(handler)
@@ -104,7 +105,11 @@ pub fn build_python(ctx: RpcContext, runtime: str, props: std.json.Value, contai
         }
         write_text("$out/Dockerfile", text)?
     } else {
-        let install: Vec<str> = ["pip", "install", "-r", requirements, "--target", out.clone(), "--python-platform", platform, "--python-version", version]
+        let install: Vec<str> = ["pip", "install", "-r", requirements, "--target", out.clone(), "--python-version", version]
+        if !here {
+            install.push("--python-platform")
+            install.push(platform)
+        }
         let _ = run_ok("Installing Python packages for $handler", "uv", install, out, ctx.env)?
     }
 
