@@ -39,7 +39,7 @@ Without `--stage`, it uses `SST_STAGE`, then `.sst/stage`, then your user name.
 
 Not supported yet; each stops with an error:
 
-- Running functions and site dev commands locally in `ssb dev`; see below
+- Running Python, Go and Rust functions and site dev commands locally in `ssb dev`; see below
 - The `cloudflare` home
 - Cloudflare Workers, and DNS records on Cloudflare or Vercel
 - `providers.aws.assumeRoles`; use a profile that assumes the role
@@ -64,7 +64,11 @@ It doesn't generate Python or Ruby types.
 
 `ssb dev` deploys the stage in dev mode, then deploys again whenever `sst.config.ts` or a file it imports is saved. A failed deploy shows its error and keeps waiting. Ctrl-C stops it.
 
-**Functions don't run locally yet.** Dev mode replaces their code with a stand-in that forwards requests to your machine. `ssb` receives them, but answers each with an error. Run `ssb deploy` to put the real code back.
+**Node.js functions run on your machine.** Dev mode replaces their deployed code with a stand-in that forwards each request to `ssb`, which runs your code with the function's own environment, links and AWS permissions. Saving a file restarts the functions that use it. Their logs and errors appear in the terminal. Run `ssb deploy` to put the real code back.
+
+- Python, Go and Rust functions answer with an error for now.
+- A streamed response arrives all at once, when the function has finished.
+- Changing a function's code while it answers a request ends that request with an error.
 
 Dev mode needs an AppSync events API that every app in the account and region shares. If there is none, `ssb dev` stops and asks you to run `ssb dev --create-events-api` once.
 
@@ -119,7 +123,7 @@ module.exports = {
 
 ## Develop
 
-`blood test` runs the tests. `src/engine.blood` drives Pulumi, `src/rpc.blood` answers the components, `src/resources.blood` holds the AWS helpers, `src/aws.blood` calls the `aws` CLI, `src/home.blood` stores state, `src/project.blood` loads the app, `src/dev.blood` runs dev mode, `src/events.blood` and `src/packets.blood` connect it to deployed functions, `js/build.mjs` runs esbuild, and `js/patch-platform.mjs` applies `ssb`'s fixes to SST's components; re-run `scripts/setup.sh` after changing either.
+`blood test` runs the tests. `src/engine.blood` drives Pulumi, `src/rpc.blood` answers the components, `src/resources.blood` holds the AWS helpers, `src/aws.blood` calls the `aws` CLI, `src/home.blood` stores state, `src/project.blood` loads the app, `src/dev.blood` runs dev mode, `src/events.blood` and `src/packets.blood` connect it to deployed functions, `src/local.blood` and `src/local_run.blood` run them on this machine, `js/build.mjs` runs esbuild, and `js/patch-platform.mjs` applies `ssb`'s fixes to SST's components; re-run `scripts/setup.sh` after changing either.
 
 All AWS calls go through the `AwsApi` service. Tests provide `AwsApi.Fake` from `src/aws_tests.blood`, an in-memory AWS that can fail any call (`FakeAws.fail_on`) or let another deploy write at a chosen moment (`FakeAws.rival`).
 

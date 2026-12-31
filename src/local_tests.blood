@@ -1,0 +1,121 @@
+/// Local functions in every awkward order: restarts, crashes, late introductions and stale calls.
+namespace ssb
+
+priv fn started(worker: str) -> Message {
+    Message { kind: 0, source: worker.clone(), id: "i", body: std.bytes.of_str("{\"functionID\":\"Api\",\"environment\":[\"A=1\"]}") }
+}
+
+priv fn asked(worker: str, id: str) -> Message {
+    let raw = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nLambda-Runtime-Aws-Request-Id: $id\r\nLambda-Runtime-Deadline-Ms: 9\r\n\r\n{}"
+    Message { kind: 2, source: worker.clone(), id: "n", body: std.bytes.of_str(raw) }
+}
+
+/// What was sent to deployed workers, as `kind:id`, without the messages that ask them to wait.
+priv fn sent(s: LocalState) -> Vec<str> {
+    let out: Vec<str> = []
+    for pair in s.outbox { if pair.1.kind != KEEP_WAITING { out.push("${pair.1.kind}:${pair.1.id}") } }
+    out
+}
+
+priv fn took(w: Work) -> str { match w { .Request(r) => r.id.clone(), .Nothing => "nothing", .Outdated => "outdated" } }
+
+test "a request is read with its Lambda headers and body" {
+    let r = read_request(asked("w", "r1").body) ?? fail Fail { message: "not read" }
+    assert r.id == "r1" && std.text.from_utf8_lossy(r.body) == "{}"
+    assert r.headers.contains(("lambda-runtime-deadline-ms", "9")) && r.headers.len() == 2
+    assert read_request(std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")) is .None
+    assert read_request(std.bytes.of_str("nonsense")) is .None
+}
+
+test "a request goes to its function and the answer goes back" {
+    let s = LocalState {}
+    s.receive(started("w"), "f")
+    assert s.workers[0].env == ["A=1"]
+    let turn = s.ask("w", 1) ?? 0
+    assert took(s.take("w", turn)) == "nothing"
+    s.receive(asked("w", "r1"), "f")
+    assert s.outbox[0].1.kind == KEEP_WAITING
+    assert took(s.take("w", turn)) == "r1"
+    assert !s.answer("w", "other", false, []) && s.answer("w", "r1", false, std.bytes.of_str("yes"))
+    assert !s.answer("w", "r1", false, [])
+    assert sent(s) == ["3:r1"]
+}
+
+test "a worker from an earlier session is asked to introduce itself, and loses no request" {
+    let s = LocalState {}
+    s.receive(asked("w", "r1"), "f")
+    assert sent(s) == ["5:f-again"]
+    s.receive(asked("other", "r2"), "g")
+    s.receive(started("w"), "f")
+    let turn = s.ask("w", 1) ?? 0
+    assert took(s.take("w", turn)) == "r1" && s.early.len() == 1
+}
+
+test "only the newest call for work gets a request" {
+    let s = LocalState {}
+    s.receive(started("w"), "f")
+    let old = s.ask("w", 1) ?? 0
+    let new = s.ask("w", 1) ?? 0
+    s.receive(asked("w", "r1"), "f")
+    assert took(s.take("w", old)) == "outdated" && took(s.take("w", new)) == "r1"
+    assert s.ask("w", 9) is .None && s.ask("unknown", 1) is .None
+}
+
+test "a crash answers the request it was handling and passes on the others" {
+    let s = LocalState {}
+    s.receive(started("w"), "f")
+    let turn = s.ask("w", 1) ?? 0
+    s.receive(asked("w", "r1"), "f")
+    s.receive(asked("w", "r2"), "f")
+    let _ = s.take("w", turn)
+    assert s.ended("w", 1)
+    assert sent(s) == ["4:r1"] && s.workers[0].epoch == 2
+    let next = s.ask("w", 2) ?? 0
+    assert took(s.take("w", next)) == "r2"
+    assert !s.ended("w", 1) && s.workers.len() == 1
+    let _ = s.answer("w", "r2", false, [])
+    assert !s.ended("w", 2)
+    assert s.workers.is_empty() && sent(s) == ["4:r1", "3:r2"]
+}
+
+test "a code change replaces that function's processes only" {
+    let s = LocalState {}
+    s.receive(started("w"), "f")
+    let turn = s.ask("w", 1) ?? 0
+    s.receive(asked("w", "r1"), "f")
+    let _ = s.take("w", turn)
+    s.receive(asked("w", "r2"), "f")
+    s.restart("Other")
+    assert s.workers[0].epoch == 1
+    s.restart("Api")
+    assert s.workers[0].epoch == 2 && sent(s) == ["4:r1"] && s.workers[0].waiting.len() == 1
+    assert !s.answer("w", "r1", false, [])
+}
+
+test "a failed build answers everyone who waits" {
+    let s = LocalState {}
+    s.receive(started("w"), "f")
+    s.receive(asked("w", "r1"), "f")
+    s.receive(asked("w", "r2"), "f")
+    s.give_up("w", "broken")
+    assert sent(s) == ["4:r1", "4:r2"] && s.workers[0].waiting.is_empty()
+}
+
+test "after a failed build, the last good build's files are still watched" {
+    let files = files_to_watch(["/app/word.ts"], "/app", "src/api.handler")
+    assert files[0] == "/app/word.ts" && files.contains("/app/src/api.ts") && files.contains("/app/src/api.mjs")
+}
+
+test "a local process gets the function's environment and its own way to start" {
+    let env = local_env(["GREETING=hi", "PATH=/lambda", "AWS_LAMBDA_RUNTIME_API=old"], ["PATH=/bin", "HOME=/me", "SECRET=x"], "127.0.0.1:9/s/w/1")
+    assert env.contains("GREETING=hi") && env.contains("PATH=/bin") && env.contains("AWS_LAMBDA_RUNTIME_API=127.0.0.1:9/s/w/1")
+    assert !env.contains("PATH=/lambda") && !env.contains("SECRET=x") && !env.contains("AWS_LAMBDA_RUNTIME_API=old")
+}
+
+test "only a changed function is built again" {
+    let s = LocalState {}
+    assert s.add_target(json(r#"{"functionID":"Api","handler":"a.b"}"#))
+    assert !s.add_target(json(r#"{"functionID":"Api","handler":"a.b"}"#))
+    assert s.add_target(json(r#"{"functionID":"Api","handler":"a.c"}"#))
+    assert s.targets.len() == 1
+}

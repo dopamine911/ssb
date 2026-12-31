@@ -1,0 +1,318 @@
+/// Runs functions on this machine: Lambda's runtime API for their processes, and the processes.
+namespace ssb
+
+/// The one owner of `LocalState`, shared by the connection, the server and the supervisor.
+pub shareable service LocalFunctions {
+    fn add_target(target: std.json.Value) -> bool
+    fn receive(m: Message, fresh_id: str)
+    fn ask(worker: str, epoch: u64) -> Option<u64>
+    fn take(worker: str, turn: u64) -> Work
+    fn answer(worker: str, request: str, failed: bool, body: Vec<u8>) -> bool
+    fn give_up(worker: str, message: str)
+    fn ended(worker: str, epoch: u64) -> bool
+    fn restart(function: str)
+    fn workers() -> Vec<LocalWorker>
+    fn target(function: str) -> Option<std.json.Value>
+    fn take_outbox() -> Vec<(str, Message)>
+}
+
+priv fn new_state() -> std.sync.Mutex<LocalState> { std.sync.Mutex.new(LocalState {}) }
+
+pub layer LocalFunctions.Live: LocalFunctions {
+    let state: std.sync.Mutex<LocalState> = new_state()
+
+    fn add_target(target: std.json.Value) -> bool { state.with { mut s => s.add_target(target) } }
+    fn receive(m: Message, fresh_id: str) { state.with { mut s => s.receive(m, fresh_id) } }
+    fn ask(worker: str, epoch: u64) -> Option<u64> { state.with { mut s => s.ask(worker, epoch) } }
+    fn take(worker: str, turn: u64) -> Work { state.with { mut s => s.take(worker, turn) } }
+    fn answer(worker: str, request: str, failed: bool, body: Vec<u8>) -> bool { state.with { mut s => s.answer(worker, request, failed, body) } }
+    fn give_up(worker: str, message: str) { state.with { mut s => s.give_up(worker, message) } }
+    fn ended(worker: str, epoch: u64) -> bool { state.with { mut s => s.ended(worker, epoch) } }
+    fn restart(function: str) { state.with { mut s => s.restart(function) } }
+    fn workers() -> Vec<LocalWorker> { state.with { mut s => s.workers.clone() } }
+    fn target(function: str) -> Option<std.json.Value> { state.with { mut s => find_target(s.targets, function) } }
+    fn take_outbox() -> Vec<(str, Message)> { state.with { mut s => empty_outbox(mut s) } }
+}
+
+priv fn find_target(targets: Vec<(str, std.json.Value)>, function: str) -> Option<std.json.Value> {
+    for pair in targets { if pair.0 == function { return .Some(pair.1.clone()) } }
+    .None
+}
+
+priv fn empty_outbox(mut s: LocalState) -> Vec<(str, Message)> {
+    let out = s.outbox.clone()
+    s.outbox = []
+    out
+}
+
+// Lambda's runtime API
+
+const NEXT: u32 = 1
+const INIT_ERROR: u32 = 2
+const DONE: u32 = 3
+const FAILED: u32 = 4
+const LOOK_MS: i64 = 10
+
+/// The path every call starts with: a secret only the processes know, the worker and its epoch.
+/// Without the secret, any program on this machine could answer for a function.
+pub layer LocalRoutes: http.Exchange {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let base = "/{secret}/{worker}/{epoch}/2018-06-01/runtime"
+        b.add_with_plan(.Get, "$base/invocation/next", NEXT, http.BodyPlan.Worker { max_bytes: .Some(0) })?
+        b.add_with_plan(.Post, "$base/init/error", INIT_ERROR, http.BodyPlan.Worker { max_bytes: .Some(MAX_REQUEST) })?
+        b.add_with_plan(.Post, "$base/invocation/{request}/response", DONE, http.BodyPlan.Worker { max_bytes: .Some(MAX_REQUEST) })?
+        b.add_with_plan(.Post, "$base/invocation/{request}/error", FAILED, http.BodyPlan.Worker { max_bytes: .Some(MAX_REQUEST) })?
+    }
+
+    fn check_head(_meta: http.RequestMeta, _req: http.Request) -> http.ExchangeHeadVerdict { .Proceed }
+
+    fn handle(_meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        .Reply(http.Response.status(404))
+    }
+}
+
+pub layer LocalRuntime(secret: str, color: bool): http.WorkerHandler needs { LocalFunctions, std.sys.Clock, std.sys.Stdio } {
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if !std.crypto.ct_eq(req.param(0) ?? "", secret) { return .Reply(http.Response.status(403)) }
+        let worker = req.param(1) ?? ""
+        let epoch = std.num.parse_u64(req.param(2) ?? "") ?? 0
+        if req.route_id() == NEXT { return next_work(worker, epoch) }
+        let body = req.body_bytes().to_vec()
+        if req.route_id() == INIT_ERROR {
+            LocalFunctions.give_up(worker, failure_text(body))
+            return .Reply(http.Response.status(202))
+        }
+        let failed = req.route_id() == FAILED
+        if LocalFunctions.answer(worker, req.param(3) ?? "", failed, body) { show_answer(worker, failed, body, color) }
+        .Reply(http.Response.status(202))
+    }
+}
+
+/// Holds a process's call until there is a request for it.
+priv fn next_work(worker: str, epoch: u64) -> http.Outcome needs { LocalFunctions, std.sys.Clock } {
+    let turn = LocalFunctions.ask(worker, epoch) ?? return .Reply(http.Response.status(410))
+    while !std.tasks.scope_cancelled() {
+        match LocalFunctions.take(worker, turn) {
+            .Outdated => return .Reply(http.Response.status(410))
+            .Nothing => sleep_ms(LOOK_MS)
+            .Request(r) => {
+                let out = http.Response.bytes(200, r.body.clone()).with_content_type("application/json")
+                for h in r.headers { out = out.with_header(h.0, h.1) }
+                return .Reply(out)
+            }
+        }
+    }
+    .Reply(http.Response.status(503))
+}
+
+priv fn failure_text(body: Vec<u8>) -> str {
+    let said = std.json.Value.parse(std.text.from_utf8_lossy(body)) ?? .Null
+    let kind = text_at(said, "errorType")
+    let message = text_at(said, "errorMessage")
+    if kind.is_empty() { message } else { "$kind: $message" }
+}
+
+priv fn function_of(worker: str) -> str needs { LocalFunctions } {
+    for w in LocalFunctions.workers() { if w.id == worker { return w.function.clone() } }
+    "Function"
+}
+
+priv fn show_answer(worker: str, failed: bool, body: Vec<u8>, color: bool) needs { LocalFunctions, std.sys.Stdio } {
+    let ui = Ui { color, command: "deploy" }
+    if failed { ui.event(.Bad, function_of(worker), failure_text(body)) } else { ui.event(.Good, function_of(worker), "answered") }
+}
+
+/// Serves the runtime API on loopback. `port` gets the port, or 1 when that failed.
+pub fn serve_local(pool: http.WorkerPool, port: std.sync.Atomic<u32>)
+    needs { http.SseHub, std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    provide { http.Ticker.None, http.PipeLane.None, LocalRoutes, http.WorkerLane.FromPool(pool) } {
+        try {
+            let limits = http.Config { max_body: MAX_REQUEST }
+            let (srv, handle) = http.BoundServer.bind(http.ServerConfig { config: limits, drain_ms: 0 })?
+            defer handle.release()
+            port.store(srv.port().to_u32(), .Release)
+            srv.run()?
+        } catch { _ => port.store(1, .Release) }
+    }
+}
+
+// Processes
+
+/// A function that was built, and the files that went into it.
+struct LocalBuild { function: str, target: str, handler: str, out: str, trouble: str, seen: Vec<(str, str)> }
+
+struct LocalProcess { worker: str, function: str, epoch: u64, child: std.sys.IoChild, rest: std.bytes.Bytes }
+
+/// `before` holds the files of the function's last build: a failed one doesn't say what it read.
+priv fn build_local(ctx: RpcContext, function: str, target: std.json.Value, before: Vec<str>) -> LocalBuild
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random }
+{
+    let out = LocalBuild { function: function.clone(), target: target.encode(), handler: "", out: "", trouble: "", seen: [] }
+    let runtime = text_at(target, "runtime")
+    if !runtime.starts_with("node") {
+        out.trouble = "ssb dev can't run $runtime functions locally yet."
+        return out
+    }
+    match try build_function(ctx, target) {
+        .Ok(built) => {
+            out.handler = text_at(built, "handler")
+            out.out = text_at(built, "out")
+            let files: Vec<str> = []
+            for item in items_of(at(built, "inputs")) { files.push(item.as_str() ?? "") }
+            out.seen = stamps(files)
+            let errors: Vec<str> = []
+            for item in items_of(at(built, "errors")) { errors.push(item.as_str() ?? "") }
+            out.trouble = std.text.join(errors, "\n")
+        }
+        .Err(e) => { out.trouble = e.message.clone() }
+    }
+    if out.seen.is_empty() { out.seen = stamps(files_to_watch(before, ctx.root, text_at(target, "handler"))) }
+    out
+}
+
+/// What to watch after a failed build: the files of the last good one, and every file the handler
+/// could be, since it may not exist yet.
+pub fn files_to_watch(before: Vec<str>, root: str, handler: str) -> Vec<str> {
+    let (base, _name) = split_handler(handler)
+    let out = before.clone()
+    for ext in HANDLER_EXTENSIONS { out.push(std.path.normalize(std.path.join(root, "$base$ext"))) }
+    out
+}
+
+/// The deployed function's environment, plus what a local process needs to start.
+pub fn local_env(deployed: Vec<str>, own: Vec<str>, api: str) -> Vec<str> {
+    let extra: Vec<str> = ["AWS_LAMBDA_RUNTIME_API=$api"]
+    for key in ["PATH", "HOME", "NODE_OPTIONS", "VSCODE_INSPECTOR_OPTIONS"] { extra.push("$key=${env_get(own, key)}") }
+    env_with(deployed, extra)
+}
+
+priv fn start_process(ctx: RpcContext, w: LocalWorker, b: LocalBuild, base: str) -> LocalProcess needs { std.sys.Process } fails { Fail } {
+    let args: Vec<str> = ["--enable-source-maps", "--no-warnings", "${ctx.data}/platform/dist/nodejs-runtime/index.js", "${b.out}/${b.handler}", w.id.clone()]
+    let env = local_env(w.env, ctx.env, "$base/${w.id}/${w.epoch}")
+    let cmd = std.sys.Command { args, cwd: b.out.clone(), env: .Some(env), ..std.sys.command("node") }
+    let options = std.sys.SpawnOptions { stdin: .Null, stderr: .MergeStdout, ..std.sys.SpawnOptions.piped() }
+    let child = std.sys.spawn_io(cmd, options) catch { e => fail io_fail("could not start node", e) }
+    LocalProcess { worker: w.id.clone(), function: w.function.clone(), epoch: w.epoch, child, rest: std.bytes.Bytes.new() }
+}
+
+/// Shows what a process printed. Returns whether it is still running.
+priv fn listen(mut p: LocalProcess, ui: Ui) -> bool needs { std.sys.Stdio } {
+    let open = true
+    loop {
+        match try p.child.read_stdout_within(mut p.rest, 0) {
+            .Ok(0) => {
+                open = false
+                break
+            }
+            .Ok(_) => {}
+            .Err(e) => {
+                if e.kind != .TimedOut { open = false }
+                break
+            }
+        }
+    }
+    for line in take_lines(mut p.rest) { ui.event(.Dim, p.function, line) }
+    open
+}
+
+/// The complete lines in `rest`, which keeps an unfinished one.
+pub fn take_lines(mut rest: std.bytes.Bytes) -> Vec<str> {
+    let lines: Vec<str> = []
+    let from: u64 = 0
+    for i in 0..rest.len() {
+        if rest.view_of()[i] == '\n' {
+            lines.push(std.text.from_utf8_lossy(rest.view_of()[from..i]))
+            from = i + 1
+        }
+    }
+    if from > 0 {
+        let kept = rest.view_of()[from..rest.len()].to_vec()
+        rest.clear()
+        rest.push_bytes(kept)
+    }
+    lines
+}
+
+/// Whether `workers` still wants this process.
+pub fn is_current(workers: Vec<LocalWorker>, worker: str, epoch: u64) -> bool {
+    for w in workers { if w.id == worker && w.epoch == epoch { return true } }
+    false
+}
+
+/// Builds functions, and starts and replaces their processes, until the task is cancelled.
+pub fn supervise(ctx: RpcContext, port: u32, secret: str, color: bool)
+    needs { LocalFunctions, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    let ui = Ui { color, command: "deploy" }
+    let base = "127.0.0.1:$port/$secret"
+    let builds: Vec<LocalBuild> = []
+    let files: Map<str, Vec<str>> = Map.new()
+    let running: Vec<LocalProcess> = Vec.new_linear<LocalProcess>()
+    let ticks: u64 = 0
+    while !std.tasks.scope_cancelled() {
+        // Four times a second is enough to notice a saved file or a changed target.
+        if ticks % 12 == 0 {
+            let kept: Vec<LocalBuild> = []
+            for b in builds {
+                let target = LocalFunctions.target(b.function) ?? continue
+                if changed_file(b.seen) is .None && target.encode() == b.target { kept.push(b.clone()) } else {
+                    ui.event(.Info, b.function, "changed, building again")
+                    LocalFunctions.restart(b.function)
+                }
+            }
+            builds = kept
+        }
+        ticks += 1
+
+        let workers = LocalFunctions.workers()
+        let still: Vec<LocalProcess> = Vec.new_linear<LocalProcess>()
+        while running.len() > 0 {
+            let p = running.pop_linear() ?? break
+            let open = listen(mut p, ui)
+            if open && is_current(workers, p.worker, p.epoch) {
+                still.push_linear(move p)
+                continue
+            }
+            let LocalProcess { worker, function, epoch, child, rest: _ } = move p
+            child.abort()
+            if !open && LocalFunctions.ended(worker, epoch) { ui.event(.Bad, function, "its process ended before it answered") }
+        }
+        std.mem.swap(mut running, mut still)
+        still.drain_with { move p => stop_process(move p) }
+
+        for w in LocalFunctions.workers() {
+            if has_process(running, w.id) { continue }
+            let at_build = builds.len()
+            for i in 0..builds.len() { if builds[i].function == w.function { at_build = i } }
+            if at_build == builds.len() {
+                // Its deploy may still be registering it.
+                let target = LocalFunctions.target(w.function) ?? continue
+                let built = build_local(ctx, w.function, target, files.lookup(w.function) ?? [])
+                files.insert(w.function.clone(), paths_of(built.seen))
+                builds.push(built)
+                if !builds[at_build].trouble.is_empty() { ui.event(.Bad, w.function, builds[at_build].trouble) }
+            }
+            if !builds[at_build].trouble.is_empty() {
+                LocalFunctions.give_up(w.id, "The function failed to build: ${builds[at_build].trouble}")
+                continue
+            }
+            match try start_process(ctx, w, builds[at_build], base) {
+                .Ok(p) => running.push_linear(move p)
+                .Err(e) => LocalFunctions.give_up(w.id, e.message)
+            }
+        }
+        sleep_ms(20)
+    }
+    running.drain_with { move p => stop_process(move p) }
+}
+
+priv fn stop_process(move p: LocalProcess) needs { std.sys.Process } {
+    let LocalProcess { worker: _, function: _, epoch: _, child, rest: _ } = move p
+    child.abort()
+}
+
+priv fn has_process(running: Vec<LocalProcess>, worker: str) -> bool {
+    for i in 0..running.len() { if running[i].worker == worker { return true } }
+    false
+}
