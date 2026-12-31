@@ -140,7 +140,57 @@ pub fn serve_local(pool: http.WorkerPool, port: std.sync.Atomic<u32>)
 // Processes
 
 /// A function that was built, and the files that went into it.
-struct LocalBuild { function: str, target: str, handler: str, out: str, trouble: str, seen: Vec<(str, str)> }
+struct LocalBuild {
+    function: str
+    runtime: str
+    target: str
+    handler: str
+    out: str
+    trouble: str
+    seen: Vec<(str, str)>
+    /// The source files to watch for languages whose builds don't list what they read.
+    tree: Option<SourceTree>
+}
+
+/// The files under `root` that end in one of `endings`.
+pub struct SourceTree { pub root: str, pub endings: Vec<str> }
+
+/// Where the sources of a function are, or `None` for Node.js, whose builds say it themselves.
+pub fn source_tree(root: str, runtime: str, handler: str) -> Option<SourceTree> needs { std.sys.Fs } {
+    if runtime.starts_with("python") { return .Some(SourceTree { root: root.clone(), endings: [".py", "pyproject.toml", "uv.lock"] }) }
+    if runtime == "go" {
+        let target = std.path.normalize(std.path.join(root, handler))
+        return .Some(SourceTree { root: folder_with(target, "go.mod") ?? root.clone(), endings: [".go", "go.mod", "go.sum"] })
+    }
+    if runtime == "rust" {
+        let (path, _binary) = rust_handler(root, handler)
+        let target = std.path.normalize(std.path.join(root, path))
+        // A workspace keeps its lock file at the top, above all of its crates.
+        let top = folder_with(target, "Cargo.lock") ?? folder_with(target, "Cargo.toml") ?? root.clone()
+        return .Some(SourceTree { root: top, endings: [".rs", "Cargo.toml", "Cargo.lock"] })
+    }
+    .None
+}
+
+const SKIPPED_FOLDERS: [str; 4] = ["node_modules", "target", "__pycache__", "venv"]
+
+/// The tree's files, without hidden folders and ones that hold no sources.
+pub fn source_files(tree: SourceTree) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let folders: Vec<str> = [tree.root.clone()]
+    while folders.len() > 0 {
+        let folder = folders.pop() ?? break
+        let entries = std.sys.Fs.list(folder) ?? continue
+        for entry in entries {
+            let path = std.path.join(folder, entry.name)
+            if entry.kind is .Dir {
+                if !entry.name.starts_with(".") && !SKIPPED_FOLDERS.to_vec().contains(entry.name) { folders.push(path) }
+            } else if tree.endings.any({ e => entry.name.ends_with(e) }) { out.push(path) }
+        }
+    }
+    out.sort()
+    out
+}
 
 struct LocalProcess { worker: str, function: str, epoch: u64, child: std.sys.IoChild, rest: std.bytes.Bytes }
 
@@ -148,26 +198,25 @@ struct LocalProcess { worker: str, function: str, epoch: u64, child: std.sys.IoC
 priv fn build_local(ctx: RpcContext, function: str, target: std.json.Value, before: Vec<str>) -> LocalBuild
     needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random }
 {
-    let out = LocalBuild { function: function.clone(), target: target.encode(), handler: "", out: "", trouble: "", seen: [] }
     let runtime = text_at(target, "runtime")
-    if !runtime.starts_with("node") {
-        out.trouble = "ssb dev can't run $runtime functions locally yet."
-        return out
-    }
+    let tree = source_tree(ctx.root, runtime, text_at(target, "handler"))
+    let out = LocalBuild { function: function.clone(), runtime, target: target.encode(), handler: "", out: "", trouble: "", seen: [], tree }
+    // Looked at before the build, so a file saved while it runs counts as a change.
+    if out.tree is .Some(t) { out.seen = stamps(source_files(t)) }
     match try build_function(ctx, target) {
         .Ok(built) => {
             out.handler = text_at(built, "handler")
             out.out = text_at(built, "out")
             let files: Vec<str> = []
             for item in items_of(at(built, "inputs")) { files.push(item.as_str() ?? "") }
-            out.seen = stamps(files)
+            if out.tree is .None { out.seen = stamps(files) }
             let errors: Vec<str> = []
             for item in items_of(at(built, "errors")) { errors.push(item.as_str() ?? "") }
             out.trouble = std.text.join(errors, "\n")
         }
         .Err(e) => { out.trouble = e.message.clone() }
     }
-    if out.seen.is_empty() { out.seen = stamps(files_to_watch(before, ctx.root, text_at(target, "handler"))) }
+    if out.tree is .None && out.seen.is_empty() { out.seen = stamps(files_to_watch(before, ctx.root, text_at(target, "handler"))) }
     out
 }
 
@@ -180,19 +229,42 @@ pub fn files_to_watch(before: Vec<str>, root: str, handler: str) -> Vec<str> {
     out
 }
 
+/// Whether a build's sources changed, including files that are new or gone.
+priv fn is_stale(b: LocalBuild) -> bool needs { std.sys.Fs } {
+    match b.tree {
+        .Some(t) => stamps(source_files(t)) != b.seen
+        .None => changed_file(b.seen) is .Some(_)
+    }
+}
+
+/// How to start a function's process: the program, its arguments and the runtime API's address.
+pub fn launch(runtime: str, data: str, out: str, handler: str, worker: str, api: str) -> (str, Vec<str>, str) {
+    if runtime.starts_with("python") {
+        // As a module path from the bundle's folder, which is how Lambda imports it.
+        let args: Vec<str> = ["run", "--quiet", "--no-project", "--python", runtime.replace("python", ""), "--with", "requests", "$data/platform/dist/python-runtime/index.py", handler.replace("/", "."), worker.clone()]
+        return ("uv", args, api.clone())
+    }
+    // Rust's Lambda library wants a full address, Go's only the host and path.
+    if runtime == "rust" { return ("$out/bootstrap", [], "http://$api") }
+    if runtime == "go" { return ("$out/bootstrap", [], api.clone()) }
+    let args: Vec<str> = ["--enable-source-maps", "--no-warnings", "$data/platform/dist/nodejs-runtime/index.js", "$out/$handler", worker.clone()]
+    ("node", args, api.clone())
+}
+
 /// The deployed function's environment, plus what a local process needs to start.
 pub fn local_env(deployed: Vec<str>, own: Vec<str>, api: str) -> Vec<str> {
-    let extra: Vec<str> = ["AWS_LAMBDA_RUNTIME_API=$api"]
+    // The stand-in leaves out the memory size, which Rust's Lambda library insists on.
+    let extra: Vec<str> = ["AWS_LAMBDA_RUNTIME_API=$api", "AWS_LAMBDA_FUNCTION_MEMORY_SIZE=1024", "PYTHONUNBUFFERED=1"]
     for key in ["PATH", "HOME", "NODE_OPTIONS", "VSCODE_INSPECTOR_OPTIONS"] { extra.push("$key=${env_get(own, key)}") }
     env_with(deployed, extra)
 }
 
 priv fn start_process(ctx: RpcContext, w: LocalWorker, b: LocalBuild, base: str) -> LocalProcess needs { std.sys.Process } fails { Fail } {
-    let args: Vec<str> = ["--enable-source-maps", "--no-warnings", "${ctx.data}/platform/dist/nodejs-runtime/index.js", "${b.out}/${b.handler}", w.id.clone()]
-    let env = local_env(w.env, ctx.env, "$base/${w.id}/${w.epoch}")
-    let cmd = std.sys.Command { args, cwd: b.out.clone(), env: .Some(env), ..std.sys.command("node") }
+    let (program, args, api) = launch(b.runtime, ctx.data, b.out, b.handler, w.id, "$base/${w.id}/${w.epoch}")
+    let env = local_env(w.env, ctx.env, api)
+    let cmd = std.sys.Command { args, cwd: b.out.clone(), env: .Some(env), ..std.sys.command(program) }
     let options = std.sys.SpawnOptions { stdin: .Null, stderr: .MergeStdout, ..std.sys.SpawnOptions.piped() }
-    let child = std.sys.spawn_io(cmd, options) catch { e => fail io_fail("could not start node", e) }
+    let child = std.sys.spawn_io(cmd, options) catch { e => fail io_fail("could not start $program", e) }
     LocalProcess { worker: w.id.clone(), function: w.function.clone(), epoch: w.epoch, child, rest: std.bytes.Bytes.new() }
 }
 
@@ -256,7 +328,7 @@ pub fn supervise(ctx: RpcContext, port: u32, secret: str, color: bool)
             let kept: Vec<LocalBuild> = []
             for b in builds {
                 let target = LocalFunctions.target(b.function) ?? continue
-                if changed_file(b.seen) is .None && target.encode() == b.target { kept.push(b.clone()) } else {
+                if !is_stale(b) && target.encode() == b.target { kept.push(b.clone()) } else {
                     ui.event(.Info, b.function, "changed, building again")
                     LocalFunctions.restart(b.function)
                 }

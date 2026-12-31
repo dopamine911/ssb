@@ -118,12 +118,33 @@ priv fn publish(link: EventsLink, keys: AwsKeys, to: str, m: Message) needs { ht
     }
 }
 
-/// Sends answers to deployed workers, in order, until the task is cancelled.
+/// A message to send again at `due`, in case AppSync lost it.
+struct Repeat { due: u64, to: str, message: Message }
+
+/// When a message is repeated, after it was first sent.
+const REPEAT_AFTER_NS: [u64; 2] = [1_000_000_000, 4_000_000_000]
+
+/// Sends answers to deployed workers, in order, until the task is cancelled. AppSync sometimes loses
+/// a message it accepted, which would leave a caller waiting until its function times out, so each
+/// one is repeated. Workers ignore packets they already have.
 pub fn send_answers(link: EventsLink, aws: Aws, color: bool) needs { AwsApi, LocalFunctions, http.Client, std.sys.Clock, std.sys.Stdio } {
     let ui = Ui { color, command: "deploy" }
     let cache = KeyCache { keys: AwsKeys { id: "", secret: "", token: "" }, until: 0 }
+    let repeats: Vec<Repeat> = []
     while !std.tasks.scope_cancelled() {
         let messages = LocalFunctions.take_outbox()
+        let now = std.sys.Clock.now()
+        for pair in messages {
+            for wait in REPEAT_AFTER_NS { repeats.push(Repeat { due: now + wait, to: pair.0.clone(), message: pair.1.clone() }) }
+        }
+        // New messages go first; a repeat can wait.
+        if messages.is_empty() {
+            let later: Vec<Repeat> = []
+            for r in repeats {
+                if r.due <= now && messages.is_empty() { messages.push((r.to.clone(), r.message.clone())) } else { later.push(r.clone()) }
+            }
+            repeats = later
+        }
         for pair in messages {
             let sent = try { publish(link, cache.get(aws)?, pair.0, pair.1)? }
             if sent is .Err(e) {

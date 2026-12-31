@@ -40,8 +40,18 @@ pub fn rust_handler(root: str, handler: str) -> (str, str) needs { std.sys.Fs } 
     (base, name.replace(".", ""))
 }
 
-/// Compiles a Rust handler to `out/bootstrap`.
-pub fn build_rust(ctx: RpcContext, arch: str, handler: str, out: str) -> str
+/// The program Cargo reports it built, from its JSON messages.
+pub fn cargo_program(messages: str) -> str {
+    let found = ""
+    for line in messages.lines() {
+        let program = text_at(std.json.Value.parse(line) ?? .Null, "executable")
+        if !program.is_empty() { found = program }
+    }
+    found
+}
+
+/// Compiles a Rust handler to `out/bootstrap`, for Lambda or, when `here`, for this machine.
+pub fn build_rust(ctx: RpcContext, arch: str, handler: str, out: str, here: bool) -> str
     needs { std.sys.Process, std.sys.Fs } fails { Fail }
 {
     let (path, named) = rust_handler(ctx.root, handler)
@@ -53,6 +63,18 @@ pub fn build_rust(ctx: RpcContext, arch: str, handler: str, out: str) -> str
     }
     let binary = if named.is_empty() { toml_name(read_text("$root/Cargo.toml")?, "$root/Cargo.toml", "package")? } else { named }
     if binary.is_empty() { fail Fail { message: "$root/Cargo.toml has no package. Point the handler at one of the workspace's crates." } }
+    if here {
+        if (try run("cargo", ["--version"], root, ctx.env)) is .Err(_) {
+            fail Fail { message: "Rust functions need Rust. Install it from https://rustup.rs and try again." }
+        }
+        // Cargo says where the program is: a workspace's crates share a `target` folder elsewhere.
+        let said = run_ok("Building $handler", "cargo", ["build", "--bin", binary, "--message-format=json-render-diagnostics"], root, ctx.env)?
+        let program = cargo_program(said)
+        if program.is_empty() { fail Fail { message: "Cargo built $handler without a program" } }
+        let _ = std.sys.Fs.copy_file(program, "$out/bootstrap") catch { e => fail io_fail("could not copy $program", e) }
+        let _ = run_ok("Preparing $handler", "chmod", ["755", "$out/bootstrap"], out, ctx.env)?
+        return "bootstrap"
+    }
     let tool = try run("cargo", ["lambda", "--version"], root, ctx.env)
     let ready = match tool { .Ok(said) => succeeded(said), .Err(_) => false }
     if !ready { fail Fail { message: "Rust functions need Rust and Cargo Lambda. Install them from https://www.cargo-lambda.info and try again." } }
@@ -65,8 +87,9 @@ pub fn build_rust(ctx: RpcContext, arch: str, handler: str, out: str) -> str
     "bootstrap"
 }
 
-/// Compiles a Go handler, a folder or a `.go` file, to `out/bootstrap`.
-pub fn build_go(ctx: RpcContext, arch: str, handler: str, out: str) -> str
+/// Compiles a Go handler, a folder or a `.go` file, to `out/bootstrap`, for Lambda or, when `here`,
+/// for this machine.
+pub fn build_go(ctx: RpcContext, arch: str, handler: str, out: str, here: bool) -> str
     needs { std.sys.Process, std.sys.Fs } fails { Fail }
 {
     let target = std.path.normalize(std.path.join(ctx.root, handler))
@@ -77,6 +100,10 @@ pub fn build_go(ctx: RpcContext, arch: str, handler: str, out: str) -> str
     }
     if (try run("go", ["version"], "", ctx.env)) is .Err(_) {
         fail Fail { message: "Go functions need Go. Install it from https://go.dev/dl/ and try again." }
+    }
+    if here {
+        let _ = run_ok("Building $handler", "go", ["build", "-o", "$out/bootstrap", go_package(root, target)], root, ctx.env)?
+        return "bootstrap"
     }
     let cpu = if arch == "arm64" { "arm64" } else { "amd64" }
     let env = env_with(ctx.env, ["CGO_ENABLED=0", "GOOS=linux", "GOARCH=$cpu"])

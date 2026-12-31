@@ -39,7 +39,7 @@ Without `--stage`, it uses `SST_STAGE`, then `.sst/stage`, then your user name.
 
 Not supported yet; each stops with an error:
 
-- Running Python, Go and Rust functions and site dev commands locally in `ssb dev`; see below
+- Running site dev commands in `ssb dev`
 - The `cloudflare` home
 - Cloudflare Workers, and DNS records on Cloudflare or Vercel
 - `providers.aws.assumeRoles`; use a profile that assumes the role
@@ -64,9 +64,10 @@ It doesn't generate Python or Ruby types.
 
 `ssb dev` deploys the stage in dev mode, then deploys again whenever `sst.config.ts` or a file it imports is saved. A failed deploy shows its error and keeps waiting. Ctrl-C stops it.
 
-**Node.js functions run on your machine.** Dev mode replaces their deployed code with a stand-in that forwards each request to `ssb`, which runs your code with the function's own environment, links and AWS permissions. Saving a file restarts the functions that use it. Their logs and errors appear in the terminal. Run `ssb deploy` to put the real code back.
+**Functions run on your machine**, whether they are written in Node.js, Python, Go or Rust. Dev mode replaces their deployed code with a stand-in that forwards each request to `ssb`, which runs your code with the function's own environment, links and AWS permissions. Saving a file restarts the functions that use it. Their logs and errors appear in the terminal. Run `ssb deploy` to put the real code back.
 
-- Python, Go and Rust functions answer with an error for now.
+- Functions run with your machine's tools and processor, not Lambda's. Python container functions run without Docker, so system packages from their `Dockerfile` are missing.
+- Rust functions need only Rust in dev mode, not Cargo Lambda. A first build can take minutes, and other functions wait for it.
 - A streamed response arrives all at once, when the function has finished.
 - Changing a function's code while it answers a request ends that request with an error.
 
